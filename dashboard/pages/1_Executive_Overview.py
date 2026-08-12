@@ -58,6 +58,7 @@ def add_predictions(model, feature_names, df):
         X = pd.DataFrame(0.0, index=df.index, columns=feature_names)
         common = [c for c in feature_names if c in df.columns and c not in drop]
         X[common] = df[common].values
+        X = X.fillna(0.0)
         df["pd_prob"] = model.predict_proba(X)[:, 1]
 
     df["risk_segment"] = pd.cut(

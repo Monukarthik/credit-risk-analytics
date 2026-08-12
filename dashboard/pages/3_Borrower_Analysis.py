@@ -54,6 +54,7 @@ def add_preds(model, fn, df):
         X = pd.DataFrame(0.0, index=df.index, columns=fn)
         common = [c for c in fn if c in df.columns and c not in drop]
         X[common] = df[common].values
+        X = X.fillna(0.0)
         df["pd_prob"] = model.predict_proba(X)[:, 1]
     return df
 
