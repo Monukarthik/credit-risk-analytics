@@ -228,6 +228,60 @@ def analyse_class_imbalance(df: pd.DataFrame) -> float:
     return ratio
 
 
+def validate_and_clean(df: pd.DataFrame, label: str = "dataset") -> pd.DataFrame:
+    """
+    Final safety pass — guarantees the saved CSV has zero NaN / Inf values.
+
+    Strategy (in order):
+      1. Replace ±Inf with NaN so they are caught by the same imputation.
+      2. Numeric columns  → fill NaN with column median (robust to skew).
+      3. Object columns   → fill NaN with 'Unknown'.
+      4. Any remaining NaN (e.g. all-NaN column medians) → fill with 0.
+      5. Assert zero remaining nulls and raise if found.
+    """
+    print(f"\n[Final] Validating & cleaning {label} …")
+
+    # Step 1 — replace Inf
+    inf_count = np.isinf(df.select_dtypes(include=[np.number])).sum().sum()
+    if inf_count > 0:
+        print(f"        Replacing {inf_count:,} ±Inf values with NaN")
+        df = df.replace([np.inf, -np.inf], np.nan)
+
+    # Step 2 — numeric NaN → median
+    num_cols = df.select_dtypes(include=[np.number]).columns
+    num_nulls = df[num_cols].isnull().sum().sum()
+    if num_nulls > 0:
+        print(f"        Imputing {num_nulls:,} numeric NaN values with column median")
+        df[num_cols] = df[num_cols].fillna(df[num_cols].median())
+
+    # Step 3 — object & category NaN → 'Unknown'
+    obj_cols = df.select_dtypes(include=["object", "category"]).columns
+    obj_nulls = df[obj_cols].isnull().sum().sum()
+    if obj_nulls > 0:
+        print(f"        Filling {obj_nulls:,} categorical NaN values with 'Unknown'")
+        for col in obj_cols:
+            if df[col].isnull().any():
+                if df[col].dtype.name == "category" and "Unknown" not in df[col].cat.categories:
+                    df[col] = df[col].cat.add_categories(["Unknown"])
+                df[col] = df[col].fillna("Unknown")
+
+    # Step 4 — catch-all for columns whose median is itself NaN (all-NaN numeric columns)
+    still_null = df.isnull().sum().sum()
+    if still_null > 0:
+        print(f"        Catch-all: filling {still_null:,} remaining NaN with 0")
+        for col in df.columns:
+            if df[col].isnull().any():
+                if df[col].dtype.name == "category" and 0 not in df[col].cat.categories:
+                    df[col] = df[col].cat.add_categories([0])
+                df[col] = df[col].fillna(0)
+
+    # Step 5 — assert
+    final_null = df.isnull().sum().sum()
+    assert final_null == 0, f"Still {final_null} NaN values after cleaning!"
+    print(f"        Zero NaN values confirmed. Shape: {df.shape[0]:,} x {df.shape[1]}")
+    return df
+
+
 # ─────────────────────────────────────────────
 # Main pipeline
 # ─────────────────────────────────────────────
@@ -264,7 +318,10 @@ def run_preprocessing(nrows: int = None) -> pd.DataFrame:
     if "fico_range_low" in df.columns and "fico_range_high" in df.columns:
         df["fico_avg"] = (df["fico_range_low"] + df["fico_range_high"]) / 2
 
-    print(f"\n✅  Final dataset: {df.shape[0]:,} rows × {df.shape[1]} columns")
+    # ── Final validation: guarantee zero NaN / Inf before saving ──
+    df = validate_and_clean(df, label="loan_clean.csv")
+
+    print(f"\nFinal dataset: {df.shape[0]:,} rows x {df.shape[1]} columns")
     print(f"    Saving to {CLEAN_PATH} …")
     df.to_csv(CLEAN_PATH, index=False)
     print("    Done.\n")
