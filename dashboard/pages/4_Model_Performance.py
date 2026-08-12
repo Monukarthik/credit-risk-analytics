@@ -68,6 +68,7 @@ def load_test_data(n=30_000):
     obj = df.select_dtypes(include=["object","category"]).columns.tolist()
     drop = [c for c in EXCLUDE + obj if c in df.columns]
     X = df.drop(columns=drop)
+    X = X.fillna(0.0)
     y = df["default"]
     mask = X.notna().all(axis=1) & y.notna()
     return X[mask], y[mask]
