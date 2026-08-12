@@ -136,6 +136,7 @@ def build_portfolio_df(
     X = pd.DataFrame(0.0, index=df.index, columns=feature_names)
     common = [c for c in feature_names if c in df.columns and c not in drop]
     X[common] = df[common].values
+    X = X.fillna(0.0)  # fill any NaNs from real data with 0 (safe for all models)
 
     df = df.copy()
     df["pd_prob"] = model.predict_proba(X)[:, 1]
