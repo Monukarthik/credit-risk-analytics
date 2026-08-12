@@ -22,6 +22,11 @@ import matplotlib.pyplot as plt
 import matplotlib.ticker as mticker
 import seaborn as sns
 
+try:
+    from src.data_preprocessing import validate_and_clean
+except ImportError:
+    from data_preprocessing import validate_and_clean
+
 warnings.filterwarnings("ignore")
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -270,6 +275,9 @@ def run_feature_engineering() -> pd.DataFrame:
 
     df = add_derived_features(df)
     generate_all_eda_charts(df)
+
+    # Clean NaNs introduced by derived features
+    df = validate_and_clean(df, label="loan_features.csv")
 
     # Save enriched dataset
     enriched_path = os.path.join(BASE_DIR, "data", "loan_features.csv")
