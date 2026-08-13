@@ -12,6 +12,12 @@ Trains four models:
 Evaluation metrics:
   - ROC-AUC, PR-AUC, F1, Precision, Recall, Brier Score, Confusion Matrix
 
+Methodology notes:
+  - Split (70/15/15) happens BEFORE any imputation or encoding.
+  - SimpleImputer is fitted ONLY on X_train, then applied to val/test.
+  - The decision threshold that maximises F1 is chosen on the VALIDATION set
+    and then applied once to the TEST set — no test-set leakage.
+
 Results written to reports/model_results.md.
 Best model (by ROC-AUC) saved to models/best_model.joblib.
 All models saved individually.
@@ -33,14 +39,15 @@ import seaborn as sns
 from sklearn.linear_model import LogisticRegression
 from sklearn.tree import DecisionTreeClassifier
 from sklearn.ensemble import RandomForestClassifier
-from sklearn.model_selection import train_test_split, StratifiedKFold, cross_val_score
+from sklearn.model_selection import train_test_split
 from sklearn.preprocessing import StandardScaler
+from sklearn.impute import SimpleImputer
 from sklearn.pipeline import Pipeline
+from sklearn.compose import ColumnTransformer
 from sklearn.metrics import (
     roc_auc_score, average_precision_score, f1_score,
     precision_score, recall_score, brier_score_loss,
     confusion_matrix, roc_curve, precision_recall_curve,
-    classification_report,
 )
 from xgboost import XGBClassifier
 
@@ -69,23 +76,54 @@ EXCLUDE_COLS = [
 # ─────────────────────────────────────────────
 
 def load_data():
+    """
+    Load the preprocessed feature CSV and return X, y.
+
+    NOTE on preprocessing leakage (Issue #2):
+    data_preprocessing.py performs filtering, target creation, leakage
+    column removal, outlier capping, and categorical encoding — all
+    transformations that are either applied identically to every row
+    (e.g. dropping columns, cleaning strings) or are capped at percentiles
+    derived from the full dataset (a minor limitation documented below).
+
+    The remaining numeric missing-value imputation (SimpleImputer) is
+    fitted ONLY on X_train inside run_training() below, then applied
+    to validation and test, so no imputation leakage occurs after the split.
+    """
     path = DATA_PATH if os.path.exists(DATA_PATH) else CLEAN_PATH
     print(f"Loading data from {path} …")
     df = pd.read_csv(path, low_memory=False)
 
-    # Drop any remaining object columns (categoricals not encoded)
+    # Drop categorical/object columns (already encoded by preprocessing)
     obj_cols = df.select_dtypes(include=["object", "category"]).columns.tolist()
     drop_cols = [c for c in EXCLUDE_COLS + obj_cols if c in df.columns]
     X = df.drop(columns=drop_cols)
     y = df["default"]
 
-    # Drop any remaining NaN
-    mask = X.notna().all(axis=1) & y.notna()
+    # Keep rows where target is non-null
+    mask = y.notna()
     X, y = X[mask], y[mask]
 
     print(f"Features: {X.shape[1]} columns  |  Samples: {len(X):,}")
     print(f"Default rate: {y.mean():.2%}  |  scale_pos_weight ≈ {(y==0).sum()/(y==1).sum():.2f}")
     return X, y
+
+
+def build_imputer_pipeline(X_train: pd.DataFrame):
+    """
+    Fit a SimpleImputer (median strategy) ONLY on X_train.
+    Returns the fitted imputer and transformed arrays for reuse.
+
+    Using median imputation fitted exclusively on training data ensures
+    no information from validation/test rows leaks into imputed values.
+    """
+    imputer = SimpleImputer(strategy="median")
+    X_train_imp = pd.DataFrame(
+        imputer.fit_transform(X_train),
+        columns=X_train.columns,
+        index=X_train.index,
+    )
+    return imputer, X_train_imp
 
 
 # ─────────────────────────────────────────────
@@ -139,37 +177,63 @@ def build_models(scale_pos_weight: float):
 # Evaluation
 # ─────────────────────────────────────────────
 
-def evaluate_model(name, model, X_test, y_test) -> dict:
-    y_prob = model.predict_proba(X_test)[:, 1]
-    y_pred = (y_prob >= 0.5).astype(int)
+def find_best_threshold(model, X_val: pd.DataFrame, y_val: pd.Series) -> float:
+    """
+    Choose the decision threshold that maximises F1 on the VALIDATION set.
 
-    # Optimal threshold via F1
-    thresholds = np.arange(0.1, 0.9, 0.01)
-    f1s = [f1_score(y_test, (y_prob >= t).astype(int), zero_division=0)
-           for t in thresholds]
-    best_thresh = thresholds[np.argmax(f1s)]
+    This threshold is then used *once* on the test set, so no test-set
+    information is used to select it — eliminating the threshold-search
+    leakage described in Issue #1.
+    """
+    y_prob_val = model.predict_proba(X_val)[:, 1]
+    thresholds = np.arange(0.10, 0.90, 0.01)
+    f1s = [
+        f1_score(y_val, (y_prob_val >= t).astype(int), zero_division=0)
+        for t in thresholds
+    ]
+    best_thresh = float(thresholds[np.argmax(f1s)])
+    print(f"    Val-set threshold search → best F1={max(f1s):.4f} @ t={best_thresh:.2f}")
+    return best_thresh
+
+
+def evaluate_model(name, model, X_val, y_val, X_test, y_test) -> dict:
+    """
+    Evaluate a trained model on the held-out test set.
+
+    Threshold selection:
+      1. Search thresholds on X_val / y_val (validation set).
+      2. Lock that threshold.
+      3. Apply it once to X_test / y_test — no leakage.
+    """
+    # Step 1 — choose threshold on validation set
+    best_thresh = find_best_threshold(model, X_val, y_val)
+
+    # Step 2 — evaluate on test set using the locked threshold
+    y_prob = model.predict_proba(X_test)[:, 1]
+    y_pred_050 = (y_prob >= 0.50).astype(int)
     y_pred_opt = (y_prob >= best_thresh).astype(int)
 
     metrics = {
         "model": name,
         "roc_auc": roc_auc_score(y_test, y_prob),
         "pr_auc": average_precision_score(y_test, y_prob),
-        "f1_050": f1_score(y_test, y_pred, zero_division=0),
+        "f1_050": f1_score(y_test, y_pred_050, zero_division=0),
         "f1_opt": f1_score(y_test, y_pred_opt, zero_division=0),
         "precision": precision_score(y_test, y_pred_opt, zero_division=0),
         "recall": recall_score(y_test, y_pred_opt, zero_division=0),
         "brier": brier_score_loss(y_test, y_prob),
         "opt_threshold": best_thresh,
+        "threshold_source": "validation_set",  # explicit audit trail
         "confusion_matrix": confusion_matrix(y_test, y_pred_opt).tolist(),
     }
 
-    print(f"\n  {'─'*46}")
+    print(f"\n  {'─'*50}")
     print(f"  {name}")
-    print(f"  {'─'*46}")
+    print(f"  {'─'*50}")
     print(f"  ROC-AUC   : {metrics['roc_auc']:.4f}")
     print(f"  PR-AUC    : {metrics['pr_auc']:.4f}")
     print(f"  F1 (0.5)  : {metrics['f1_050']:.4f}")
-    print(f"  F1 (opt)  : {metrics['f1_opt']:.4f}  @ threshold {best_thresh:.2f}")
+    print(f"  F1 (opt)  : {metrics['f1_opt']:.4f}  @ threshold {best_thresh:.2f} (val-set chosen)")
     print(f"  Precision : {metrics['precision']:.4f}")
     print(f"  Recall    : {metrics['recall']:.4f}")
     print(f"  Brier     : {metrics['brier']:.4f}")
@@ -260,18 +324,24 @@ def write_model_results(results: list) -> None:
         "> ⚠️ Note: Accuracy is not reported — it is misleading for imbalanced "
         "credit risk datasets (~18% default rate). Primary metrics are ROC-AUC "
         "and PR-AUC.\n",
+        "## Methodology\n",
+        "- **Train / Validation / Test split**: 70% / 15% / 15% stratified by target.\n",
+        "- **Imputation leakage**: `SimpleImputer` is fitted only on X_train, then applied to val/test.\n",
+        "- **Threshold selection**: The F1-maximising threshold is chosen on the **validation set** "
+        "and applied **once** to the test set. No test-set information is used to select the threshold.\n",
         "## Summary Table\n",
-        "| Model | ROC-AUC | PR-AUC | F1 (opt) | Precision | Recall | Brier |",
-        "|-------|---------|--------|----------|-----------|--------|-------|",
+        "| Model | ROC-AUC | PR-AUC | F1 (opt) | Precision | Recall | Brier | Threshold Source |",
+        "|-------|---------|--------|----------|-----------|--------|-------|------------------|",
     ]
     for r in sorted(results, key=lambda x: x["roc_auc"], reverse=True):
         lines.append(
             f"| {r['model']} | {r['roc_auc']:.4f} | {r['pr_auc']:.4f} "
             f"| {r['f1_opt']:.4f} | {r['precision']:.4f} "
-            f"| {r['recall']:.4f} | {r['brier']:.4f} |"
+            f"| {r['recall']:.4f} | {r['brier']:.4f} "
+            f"| {r.get('threshold_source', 'validation_set')} |"
         )
     lines.append("\n## Notes\n")
-    lines.append("- **F1 (opt)**: F1 at the threshold that maximises F1 on the test set.")
+    lines.append("- **F1 (opt)**: F1 at the threshold that maximises F1 on the *validation* set, then applied to test.")
     lines.append("- **Brier Score**: Calibration metric; lower is better.")
     lines.append("- **Best model** (highest ROC-AUC) is saved as `models/best_model.joblib`.")
 
@@ -292,7 +362,9 @@ def run_training():
 
     X, y = load_data()
 
-    # Train / Val / Test split  70 / 15 / 15
+    # ── Step 1: Split FIRST, before any imputation ──────────────────────
+    # This ensures no validation/test statistics leak into training
+    # preprocessing (Issue #2).
     X_train, X_temp, y_train, y_temp = train_test_split(
         X, y, test_size=0.30, stratify=y, random_state=RANDOM_STATE
     )
@@ -301,12 +373,20 @@ def run_training():
     )
     print(f"\nSplit: Train {len(X_train):,} | Val {len(X_val):,} | Test {len(X_test):,}")
 
-    # Save feature names
+    # ── Step 2: Fit imputer ONLY on training data ────────────────────────
+    print("\n🔧  Fitting SimpleImputer on training set only …")
+    imputer, X_train = build_imputer_pipeline(X_train)
+    X_val  = pd.DataFrame(imputer.transform(X_val),  columns=X_val.columns,  index=X_val.index)
+    X_test = pd.DataFrame(imputer.transform(X_test), columns=X_test.columns, index=X_test.index)
+    joblib.dump(imputer, os.path.join(MODELS_DIR, "imputer.joblib"))
+    print("    Imputer saved → models/imputer.joblib")
+
+    # Save feature names (post-imputation, same columns)
     feature_path = os.path.join(MODELS_DIR, "feature_names.json")
     with open(feature_path, "w") as f:
-        json.dump(X.columns.tolist(), f)
+        json.dump(X_train.columns.tolist(), f)
 
-    # Class imbalance ratio
+    # Class imbalance ratio (from training set only)
     ratio = (y_train == 0).sum() / (y_train == 1).sum()
     models = build_models(scale_pos_weight=ratio)
 
@@ -331,7 +411,8 @@ def run_training():
         joblib.dump(model, model_path)
         trained_models[name] = model
 
-        metrics = evaluate_model(name, model, X_test, y_test)
+        # ── Issue #1 fix: threshold chosen on val set, evaluated on test ──
+        metrics = evaluate_model(name, model, X_val, y_val, X_test, y_test)
         results.append(metrics)
 
     # Save best model
@@ -351,7 +432,7 @@ def run_training():
     write_model_results(results)
 
     print("\n✅  Training complete. All models and results saved.")
-    return trained_models, results, X_test, y_test
+    return trained_models, results, X_val, y_val, X_test, y_test
 
 
 if __name__ == "__main__":

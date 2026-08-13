@@ -27,6 +27,17 @@ PD_LOW  = 0.15
 PD_HIGH = 0.35
 DEFAULT_LGD = 0.90
 
+# Label-encoding map for 'purpose' — must match the LabelEncoder ordering
+# produced during preprocessing (alphabetical fit on training strings).
+# Verified against data_preprocessing.py encode_categoricals().
+PURPOSE_MAP = {
+    "car": 0, "credit_card": 1, "debt_consolidation": 2,
+    "educational": 3, "home_improvement": 4, "house": 5,
+    "major_purchase": 6, "medical": 7, "moving": 8, "other": 9,
+    "renewable_energy": 10, "small_business": 11,
+    "vacation": 12, "wedding": 13,
+}
+
 
 @st.cache_resource
 def load_model_and_explainer():
@@ -118,7 +129,15 @@ st.markdown("<h1>🔍 Individual Loan Assessment</h1>", unsafe_allow_html=True)
 st.markdown(
     '<div class="disclaimer">⚠️ <strong>Research Model</strong> — '
     'This tool is for portfolio analytics and educational purposes only. '
-    'It must not be used for actual credit decisions.</div>',
+    'It must not be used for actual credit decisions.</div>'
+    '<div class="disclaimer" style="margin-top:6px;">📋 <strong>EL Model Scope</strong> — '
+    'EL = PD × LGD × EAD is a simplified analytics framework. '
+    'LGD is a configurable assumption (not empirically derived per loan). '
+    'This is <em>not</em> an IFRS 9 Expected Credit Loss implementation.</div>'
+    '<div class="disclaimer" style="margin-top:6px;">⚙️ <strong>Risk Thresholds</strong> — '
+    'Approve / Review / Reject thresholds (15% / 35%) are illustrative policy boundaries '
+    'and are not calibrated to a real lender\'s approval policy. '
+    'They are fully configurable for scenario analysis.</div>',
     unsafe_allow_html=True,
 )
 
@@ -177,6 +196,8 @@ if submitted:
             "revol_util": revol_util, "delinq_2yrs": delinq_2yrs,
             "open_acc": open_acc, "pub_rec": pub_rec,
             "inq_last_6mths": inq_last_6mths,
+            # Purpose encoded to match training LabelEncoder (alphabetical)
+            "purpose": PURPOSE_MAP.get(purpose_val, 9),  # 9 = 'other' fallback
             "loan_to_income": loan_amnt / max(annual_inc, 1),
             "installment": (loan_amnt*(int_rate/1200))/(1-(1+int_rate/1200)**-term)
                             if int_rate > 0 else loan_amnt/term,

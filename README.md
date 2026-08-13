@@ -118,7 +118,9 @@ credit-risk-analytics/
 | Random Forest | `n_estimators=300`, `class_weight='balanced'`, `max_features='sqrt'` |
 | XGBoost | `scale_pos_weight=3.99`, `eval_metric='aucpr'`, `max_depth=6` |
 
-**Evaluation metrics**: ROC-AUC · PR-AUC · F1 (threshold-optimized) · Precision · Recall · Brier Score
+**Evaluation metrics**: ROC-AUC · PR-AUC · F1 (threshold-optimized on **validation set**, applied once to test) · Precision · Recall · Brier Score
+
+> **Methodology note**: The decision threshold that maximises F1 is selected on the **validation set** (15% of data) and then applied once to the held-out **test set**. The imputer is fitted exclusively on training data. This eliminates both threshold-search leakage and imputation leakage.
 
 ### Phase 4 — SHAP Explainability
 
@@ -133,19 +135,23 @@ Top risk drivers (by mean |SHAP value|):
 
 ---
 
-## Expected Loss Framework
+## Expected Loss Analytics Framework
 
 ```
 EL = PD × LGD × EAD
 ```
 
+> ⚠️ **Scope note**: This is a **portfolio analytics and decision-support tool**, not a full IFRS 9 Expected Credit Loss implementation. LGD is a configurable assumption (not empirically estimated per loan from recovery data). EAD is proxied by `loan_amnt`. For a finance interview, describe this as "Expected Loss analytics" — not an IFRS 9 ECL model.
+
 | Component | Definition | Estimation Method |
 |-----------|-----------|-------------------|
 | **PD** — Probability of Default | Likelihood borrower fails to repay | ML model `predict_proba` |
-| **LGD** — Loss Given Default | Fraction of exposure lost if default | 0.90 (unsecured personal loans; ~10% empirical recovery rate on LendingClub) — configurable |
+| **LGD** — Loss Given Default | Fraction of exposure lost if default | Fixed assumption: 0.90 (configurable; reflects ~10% recovery rate on unsecured personal loans) |
 | **EAD** — Exposure at Default | Amount at risk at time of default | `loan_amnt` (conservative proxy for outstanding principal) |
 
-### Risk Segmentation & Decision Rules
+### Risk Segmentation & Illustrative Decision Rules
+
+> ⚙️ **These thresholds are illustrative policy boundaries** for portfolio analytics demonstration. They are not calibrated to a real lender's approval policy or derived from a cost-function optimisation. They are fully configurable for scenario analysis.
 
 | Segment | PD Threshold | Decision |
 |---------|-------------|----------|
