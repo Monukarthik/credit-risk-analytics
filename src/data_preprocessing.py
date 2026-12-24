@@ -1,331 +1,171 @@
 """
 src/data_preprocessing.py
-==========================
-Phase 1 — Data Preparation for the Credit Risk Analytics Platform.
+=========================
+Phase 1 - Data preparation.
 
-Steps performed:
-  1. Load raw LendingClub CSV
-  2. Filter to completed loans (Fully Paid / Charged Off / Default)
-  3. Create binary target: default = 1, non-default = 0
-  4. Drop post-origination columns
-  5. Missing-value analysis and imputation
-  6. Outlier detection and capping (99th percentile)
-  7. Duplicate detection and removal
-  8. Categorical encoding
-  9. Class imbalance analysis
-  10. Save cleaned dataset to data/loan_clean.csv
+  1. Read only an explicit ALLOWLIST of columns known when the loan was issued.
+     Post-origination fields (payments, recoveries, hardship / settlement flags,
+     last FICO, ...) are never loaded.
+  2. Keep loans with a known final outcome and build the binary target.
+  3. Parse text fields (term, employment length, percentages, dates).
+  4. Remove duplicate loans.
+  5. Save data/loan_clean.csv.
+
+Nothing here is estimated from the data: missing values stay missing, and there
+is no capping or encoding. Those steps are fitted on the training split only,
+inside the model pipeline (see src/train.py).
 
 Usage:
     python src/data_preprocessing.py
 """
 
 import os
-import warnings
-import pandas as pd
+import sys
+
 import numpy as np
-from sklearn.preprocessing import LabelEncoder
+import pandas as pd
 
-warnings.filterwarnings("ignore")
-
-# ─────────────────────────────────────────────
-# Paths
-# ─────────────────────────────────────────────
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if BASE_DIR not in sys.path:
+    sys.path.insert(0, BASE_DIR)
+
 RAW_PATH = os.path.join(BASE_DIR, "data", "loan.csv")
 CLEAN_PATH = os.path.join(BASE_DIR, "data", "loan_clean.csv")
 
-# ─────────────────────────────────────────────
-# Constants
-# ─────────────────────────────────────────────
+RANDOM_STATE = 42
 
-# Columns that are post-origination — not used by the PD model
+# ── Columns known at origination ─────────────────────────────────────────────
+RAW_NUMERIC = [
+    "loan_amnt", "term", "int_rate", "installment", "emp_length", "annual_inc",
+    "dti", "delinq_2yrs", "fico_range_low", "fico_range_high",
+    "inq_last_6mths", "open_acc", "pub_rec", "revol_bal", "revol_util",
+    "total_acc", "collections_12_mths_ex_med", "acc_now_delinq", "mort_acc",
+    "pub_rec_bankruptcies", "tax_liens", "acc_open_past_24mths", "avg_cur_bal",
+    "bc_open_to_buy", "bc_util", "mo_sin_old_rev_tl_op", "mo_sin_rcnt_tl",
+    "num_actv_rev_tl", "num_tl_op_past_12m", "pct_tl_nvr_dlq",
+    "percent_bc_gt_75", "tot_cur_bal", "tot_hi_cred_lim", "total_bc_limit",
+]
+RAW_CATEGORICAL = [
+    "home_ownership", "verification_status", "purpose", "application_type",
+]
+RAW_DATES = ["issue_d", "earliest_cr_line"]
+
+# ── Never allowed as model inputs ────────────────────────────────────────────
+# These are only filled in or updated after the loan is issued.
 POST_ORIGINATION_COLS = [
-    "recoveries", "collection_recovery_fee",
-    "total_pymnt", "total_pymnt_inv",
-    "total_rec_prncp", "total_rec_int", "total_rec_late_fee",
-    "out_prncp", "out_prncp_inv",
-    "last_pymnt_d", "last_pymnt_amnt",
-    "next_pymnt_d",
-    "last_credit_pull_d",
-    # Last FICO is post-origination (updated after loan issued)
-    "last_fico_range_low", "last_fico_range_high",
-    # Admin/ID columns
-    "id", "member_id", "url", "desc",
-    # Redundant with funded_amnt
-    "funded_amnt_inv",
+    "loan_status", "recoveries", "collection_recovery_fee",
+    "total_pymnt", "total_pymnt_inv", "total_rec_prncp", "total_rec_int",
+    "total_rec_late_fee", "out_prncp", "out_prncp_inv", "last_pymnt_d",
+    "last_pymnt_amnt", "next_pymnt_d", "last_credit_pull_d",
+    "last_fico_range_low", "last_fico_range_high", "pymnt_plan",
+    "hardship_flag", "hardship_type", "hardship_reason", "hardship_status",
+    "hardship_amount", "hardship_start_date", "hardship_end_date",
+    "hardship_length", "hardship_dpd", "hardship_loan_status",
+    "hardship_payoff_balance_amount", "hardship_last_payment_amount",
+    "deferral_term", "payment_plan_start_date",
+    "orig_projected_additional_accrued_interest", "debt_settlement_flag",
+    "debt_settlement_flag_date", "settlement_status", "settlement_date",
+    "settlement_amount", "settlement_percentage", "settlement_term",
 ]
 
-# Loan status values that represent completed loans (known outcome)
-COMPLETED_STATUSES = [
+GOOD_STATUSES = [
     "Fully Paid",
-    "Charged Off",
-    "Default",
-    "Does not meet the credit policy. Status:Charged Off",
     "Does not meet the credit policy. Status:Fully Paid",
 ]
-
-# Bad (default) status values → target = 1
 BAD_STATUSES = [
     "Charged Off",
     "Default",
     "Does not meet the credit policy. Status:Charged Off",
 ]
 
-# Categorical columns to encode
-CATEGORICAL_COLS = [
-    "term", "grade", "sub_grade", "emp_length",
-    "home_ownership", "verification_status", "purpose",
-    "addr_state", "initial_list_status", "application_type",
-]
 
-# Numeric columns susceptible to outliers
-OUTLIER_COLS = [
-    "annual_inc", "loan_amnt", "funded_amnt", "dti",
-    "revol_bal", "total_acc", "open_acc", "installment",
-]
-
-
-# ─────────────────────────────────────────────
-# Helper functions
-# ─────────────────────────────────────────────
-
-def load_raw(path: str, nrows: int = None) -> pd.DataFrame:
-    """Load raw LendingClub CSV. Use nrows for quick testing."""
-    print(f"[1/9] Loading raw data from {path} …")
-    df = pd.read_csv(path, low_memory=False, nrows=nrows)
-    print(f"      Shape: {df.shape[0]:,} rows × {df.shape[1]} columns")
-    return df
-
-
-def filter_completed_loans(df: pd.DataFrame) -> pd.DataFrame:
-    """Keep only loans with a known final outcome."""
-    print("[2/9] Filtering to completed loans …")
-    before = len(df)
-    df = df[df["loan_status"].isin(COMPLETED_STATUSES)].copy()
-    after = len(df)
-    print(f"      Removed {before - after:,} in-progress loans "
-          f"({(before - after) / before:.1%})")
-    print(f"      Remaining: {after:,} rows")
+def load_completed_loans(path: str = RAW_PATH, chunksize: int = 250_000) -> pd.DataFrame:
+    """Read the allowlisted columns, keeping only loans with a known outcome."""
+    print(f"[1/4] Loading completed loans from {path} ...")
+    wanted = {"id", "loan_status", *RAW_NUMERIC, *RAW_CATEGORICAL, *RAW_DATES}
+    parts, total = [], 0
+    reader = pd.read_csv(
+        path, usecols=lambda c: c in wanted, dtype=str, chunksize=chunksize
+    )
+    for chunk in reader:
+        total += len(chunk)
+        parts.append(chunk[chunk["loan_status"].isin(GOOD_STATUSES + BAD_STATUSES)])
+    df = pd.concat(parts, ignore_index=True)
+    missing = wanted - set(df.columns)
+    if missing:
+        raise ValueError(f"Columns missing from {path}: {sorted(missing)}")
+    print(f"      {total:,} rows read, {len(df):,} completed loans kept")
     return df
 
 
 def create_target(df: pd.DataFrame) -> pd.DataFrame:
-    """Create binary target: 1 = default/bad, 0 = fully paid/good."""
-    print("[3/9] Creating binary target variable …")
-    df["default"] = df["loan_status"].isin(BAD_STATUSES).astype(int)
-    counts = df["default"].value_counts()
-    default_rate = counts[1] / len(df)
-    imbalance_ratio = counts[0] / counts[1]
-    print(f"      Non-default (0): {counts[0]:,} ({1 - default_rate:.1%})")
-    print(f"      Default     (1): {counts[1]:,} ({default_rate:.1%})")
-    print(f"      Imbalance ratio: {imbalance_ratio:.2f}:1")
-    print(f"      Recommended scale_pos_weight for XGBoost: {imbalance_ratio:.2f}")
-    return df
+    """1 = charged off / default, 0 = fully paid. Drops loan_status."""
+    df = df.copy()
+    df["default"] = df["loan_status"].isin(BAD_STATUSES).astype("int8")
+    print(f"[2/4] Target created: default rate {df['default'].mean():.2%}")
+    return df.drop(columns="loan_status")
 
 
-def drop_post_origination_columns(df: pd.DataFrame) -> pd.DataFrame:
-    """Drop post-origination and ID columns."""
-    print("[4/9] Dropping post-origination / irrelevant columns …")
-    cols_to_drop = [c for c in POST_ORIGINATION_COLS if c in df.columns]
-    df = df.drop(columns=cols_to_drop + ["loan_status"])
-    print(f"      Dropped {len(cols_to_drop)} post-origination columns")
-    return df
+def parse_columns(df: pd.DataFrame) -> pd.DataFrame:
+    """Convert text columns to numbers and dates. Unparseable values become NaN."""
+    print("[3/4] Parsing columns ...")
+    df = df.copy()
+    # " 36 months" -> 36
+    df["term"] = df["term"].astype("string").str.extract(r"(\d+)", expand=False)
+    # "< 1 year" -> 0, "10+ years" -> 10, missing stays missing
+    emp = df["emp_length"].astype("string")
+    years = emp.str.extract(r"(\d+)", expand=False)
+    df["emp_length"] = years.mask(emp.str.startswith("<").fillna(False), "0")
+    for col in ("int_rate", "revol_util"):
+        df[col] = df[col].astype("string").str.rstrip("%")
 
+    for col in RAW_NUMERIC:
+        values = pd.to_numeric(df[col], errors="coerce").astype("float64")
+        df[col] = values.replace([np.inf, -np.inf], np.nan).astype("float32")
 
-def analyse_missing(df: pd.DataFrame, threshold: float = 0.40) -> pd.DataFrame:
-    """
-    - Drop columns with > threshold missing values.
-    - Fill remaining numeric nulls with median.
-    - Fill remaining categorical nulls with 'Unknown'.
-    """
-    print(f"[5/9] Missing-value analysis (drop threshold: {threshold:.0%}) …")
-    missing_frac = df.isnull().mean()
-    high_missing = missing_frac[missing_frac > threshold].index.tolist()
-    print(f"      Columns dropped (>{threshold:.0%} missing): {len(high_missing)}")
-    if high_missing:
-        print(f"      → {high_missing[:10]} {'...' if len(high_missing) > 10 else ''}")
-    df = df.drop(columns=high_missing)
+    # DTI is a ratio: negative values and the 999 placeholder are not real data
+    df["dti"] = df["dti"].where((df["dti"] >= 0) & (df["dti"] < 999))
 
-    numeric_cols = df.select_dtypes(include=[np.number]).columns
-    categorical_cols = df.select_dtypes(include=["object"]).columns
+    # A handful of loans use rare home_ownership codes
+    df["home_ownership"] = df["home_ownership"].replace({"ANY": "OTHER", "NONE": "OTHER"})
 
-    df[numeric_cols] = df[numeric_cols].fillna(df[numeric_cols].median())
-    df[categorical_cols] = df[categorical_cols].fillna("Unknown")
-
-    remaining_null = df.isnull().sum().sum()
-    print(f"      Remaining nulls after imputation: {remaining_null}")
-    return df
-
-
-def cap_outliers(df: pd.DataFrame, pct: float = 0.99) -> pd.DataFrame:
-    """Cap outliers at the given percentile instead of dropping them."""
-    print(f"[6/9] Capping outliers at {pct:.0%} percentile …")
-    for col in OUTLIER_COLS:
-        if col in df.columns:
-            upper = df[col].quantile(pct)
-            capped = (df[col] > upper).sum()
-            if capped > 0:
-                df[col] = df[col].clip(upper=upper)
-                print(f"      {col}: capped {capped:,} values above {upper:,.1f}")
-    return df
+    issue = pd.to_datetime(df["issue_d"], format="%b-%Y", errors="coerce")
+    first = pd.to_datetime(df["earliest_cr_line"], format="%b-%Y", errors="coerce")
+    df["credit_history_years"] = ((issue - first).dt.days / 365.25).astype("float32")
+    df["issue_year"] = issue.dt.year
+    return df.drop(columns=RAW_DATES)
 
 
 def remove_duplicates(df: pd.DataFrame) -> pd.DataFrame:
-    """Drop exact duplicate rows."""
-    print("[7/9] Removing duplicates …")
+    """Drop repeated loan ids so one loan cannot be in both train and test."""
     before = len(df)
-    df = df.drop_duplicates()
-    after = len(df)
-    print(f"      Removed {before - after:,} duplicate rows")
+    df = df.drop_duplicates(subset="id").drop(columns="id")
+    print(f"[4/4] Removed {before - len(df):,} duplicate loans")
     return df
 
 
-def encode_categoricals(df: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
+def run_preprocessing(sample_size: int = None, raw_path: str = RAW_PATH,
+                      out_path: str = CLEAN_PATH) -> pd.DataFrame:
     """
-    Label-encode categorical columns.
-    Returns the dataframe and a dict of encoders for later inverse-transform.
+    Run preprocessing and save the result.
+
+    sample_size: optional RANDOM sample of completed loans for quick runs. (The
+    raw file is ordered by date, so taking the first N rows would be biased.)
     """
-    print("[8/9] Encoding categorical variables …")
-    encoders = {}
-
-    # Clean 'int_rate' and 'revol_util' if they come in as strings
-    for col in ["int_rate", "revol_util"]:
-        if col in df.columns and df[col].dtype == object:
-            df[col] = df[col].str.replace("%", "").astype(float)
-
-    # Clean 'term'
-    if "term" in df.columns and df["term"].dtype == object:
-        df["term"] = df["term"].str.extract(r"(\d+)").astype(float)
-
-    # Clean 'emp_length'
-    if "emp_length" in df.columns:
-        emp_map = {
-            "< 1 year": 0, "1 year": 1, "2 years": 2, "3 years": 3,
-            "4 years": 4, "5 years": 5, "6 years": 6, "7 years": 7,
-            "8 years": 8, "9 years": 9, "10+ years": 10, "Unknown": 0,
-        }
-        df["emp_length"] = df["emp_length"].map(emp_map).fillna(0)
-
-    # Label-encode remaining object columns
-    obj_cols = df.select_dtypes(include=["object"]).columns.tolist()
-    for col in obj_cols:
-        le = LabelEncoder()
-        df[col] = le.fit_transform(df[col].astype(str))
-        encoders[col] = le
-
-    print(f"      Encoded {len(obj_cols)} categorical columns")
-    return df, encoders
-
-
-def analyse_class_imbalance(df: pd.DataFrame) -> float:
-    """Print class imbalance summary and return scale_pos_weight."""
-    counts = df["default"].value_counts()
-    ratio = counts[0] / counts[1]
-    print(f"\n[9/9] Class Imbalance Summary")
-    print(f"      Non-default: {counts[0]:,} ({counts[0]/len(df):.1%})")
-    print(f"      Default:     {counts[1]:,} ({counts[1]/len(df):.1%})")
-    print(f"      scale_pos_weight = {ratio:.2f}")
-    return ratio
-
-
-def validate_and_clean(df: pd.DataFrame, label: str = "dataset") -> pd.DataFrame:
-    """
-    Final safety pass — guarantees the saved CSV has zero NaN / Inf values.
-
-    Strategy (in order):
-      1. Replace ±Inf with NaN so they are caught by the same imputation.
-      2. Numeric columns  → fill NaN with column median (robust to skew).
-      3. Object columns   → fill NaN with 'Unknown'.
-      4. Any remaining NaN (e.g. all-NaN column medians) → fill with 0.
-      5. Assert zero remaining nulls and raise if found.
-    """
-    print(f"\n[Final] Validating & cleaning {label} …")
-
-    # Step 1 — replace Inf
-    inf_count = np.isinf(df.select_dtypes(include=[np.number])).sum().sum()
-    if inf_count > 0:
-        print(f"        Replacing {inf_count:,} ±Inf values with NaN")
-        df = df.replace([np.inf, -np.inf], np.nan)
-
-    # Step 2 — numeric NaN → median
-    num_cols = df.select_dtypes(include=[np.number]).columns
-    num_nulls = df[num_cols].isnull().sum().sum()
-    if num_nulls > 0:
-        print(f"        Imputing {num_nulls:,} numeric NaN values with column median")
-        df[num_cols] = df[num_cols].fillna(df[num_cols].median())
-
-    # Step 3 — object & category NaN → 'Unknown'
-    obj_cols = df.select_dtypes(include=["object", "category"]).columns
-    obj_nulls = df[obj_cols].isnull().sum().sum()
-    if obj_nulls > 0:
-        print(f"        Filling {obj_nulls:,} categorical NaN values with 'Unknown'")
-        for col in obj_cols:
-            if df[col].isnull().any():
-                if df[col].dtype.name == "category" and "Unknown" not in df[col].cat.categories:
-                    df[col] = df[col].cat.add_categories(["Unknown"])
-                df[col] = df[col].fillna("Unknown")
-
-    # Step 4 — catch-all for columns whose median is itself NaN (all-NaN numeric columns)
-    still_null = df.isnull().sum().sum()
-    if still_null > 0:
-        print(f"        Catch-all: filling {still_null:,} remaining NaN with 0")
-        for col in df.columns:
-            if df[col].isnull().any():
-                if df[col].dtype.name == "category" and 0 not in df[col].cat.categories:
-                    df[col] = df[col].cat.add_categories([0])
-                df[col] = df[col].fillna(0)
-
-    # Step 5 — assert
-    final_null = df.isnull().sum().sum()
-    assert final_null == 0, f"Still {final_null} NaN values after cleaning!"
-    print(f"        Zero NaN values confirmed. Shape: {df.shape[0]:,} x {df.shape[1]}")
-    return df
-
-
-# ─────────────────────────────────────────────
-# Main pipeline
-# ─────────────────────────────────────────────
-
-def run_preprocessing(nrows: int = None) -> pd.DataFrame:
-    """
-    Run the full preprocessing pipeline.
-
-    Parameters
-    ----------
-    nrows : int, optional
-        Limit rows for faster testing. None = load full dataset.
-
-    Returns
-    -------
-    pd.DataFrame
-        Cleaned and encoded dataframe, also saved to data/loan_clean.csv.
-    """
-    print("=" * 55)
-    print("  Credit Risk — Data Preprocessing Pipeline")
-    print("=" * 55)
-
-    df = load_raw(RAW_PATH, nrows=nrows)
-    df = filter_completed_loans(df)
+    df = load_completed_loans(raw_path)
     df = create_target(df)
-    df = drop_post_origination_columns(df)
-    df = analyse_missing(df)
-    df = cap_outliers(df)
+    df = parse_columns(df)
     df = remove_duplicates(df)
-    df, encoders = encode_categoricals(df)
-    ratio = analyse_class_imbalance(df)
+    if sample_size and sample_size < len(df):
+        df = df.sample(sample_size, random_state=RANDOM_STATE)
+    df = df.reset_index(drop=True)
 
-    # Derive FICO average before saving
-    if "fico_range_low" in df.columns and "fico_range_high" in df.columns:
-        df["fico_avg"] = (df["fico_range_low"] + df["fico_range_high"]) / 2
+    unexpected = set(df.columns) & set(POST_ORIGINATION_COLS)
+    if unexpected:
+        raise AssertionError(f"Post-origination columns present: {unexpected}")
 
-    # ── Final validation: guarantee zero NaN / Inf before saving ──
-    df = validate_and_clean(df, label="loan_clean.csv")
-
-    print(f"\nFinal dataset: {df.shape[0]:,} rows x {df.shape[1]} columns")
-    print(f"    Saving to {CLEAN_PATH} …")
-    df.to_csv(CLEAN_PATH, index=False)
-    print("    Done.\n")
-
+    df.to_csv(out_path, index=False)
+    print(f"      Saved {len(df):,} rows x {df.shape[1]} columns -> {out_path}\n")
     return df
 
 

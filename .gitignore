@@ -17,6 +17,7 @@ env/
 # Raw data files (too large for GitHub)
 data/*.csv
 data/*.zip
+data/*.gz
 data/*.parquet
 data/*.feather
 data/*.pkl

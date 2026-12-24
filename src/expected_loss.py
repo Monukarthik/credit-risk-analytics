@@ -1,318 +1,177 @@
 """
 src/expected_loss.py
 ====================
-Expected Loss Engine — EL = PD × LGD × EAD
+Phase 5 - Expected Loss: EL = PD x LGD x EAD
 
-Components:
-  PD  — Probability of Default (model output)
-  LGD — Loss Given Default (default 0.90 for unsecured personal loans)
-  EAD — Exposure at Default (loan_amnt as proxy)
+  PD   probability of default, from the model
+  LGD  share of the balance still owed at default that is never recovered
+  EAD  balance still owed at default = loan amount x EAD_FACTOR
 
-Functions:
-  compute_expected_loss()    — per-loan EL
-  portfolio_summary()        — aggregate portfolio EL table
-  risk_segmentation_table()  — EL by Low/Medium/High segment
-  recommendation()           — Approve / Review / Reject per loan
+Both defaults are averages over the charged-off loans in this dataset, which
+owed 72% of the original amount at default and lost 91% of that balance after
+net recoveries. They are portfolio averages, not loan-level estimates.
 
 Usage:
     python src/expected_loss.py
 """
 
-import os
-import warnings
 import json
-import joblib
+import os
+import sys
+
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-import matplotlib.pyplot as plt
-
-warnings.filterwarnings("ignore")
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-MODELS_DIR = os.path.join(BASE_DIR, "models")
-DATA_PATH = os.path.join(BASE_DIR, "data", "loan_features.csv")
-CLEAN_PATH = os.path.join(BASE_DIR, "data", "loan_clean.csv")
+if BASE_DIR not in sys.path:
+    sys.path.insert(0, BASE_DIR)
+
 FIG_DIR = os.path.join(BASE_DIR, "reports", "figures")
+SUMMARY_PATH = os.path.join(BASE_DIR, "models", "expected_loss.json")
 os.makedirs(FIG_DIR, exist_ok=True)
 
-# ─── Thresholds (configurable) ───────────────
+DEFAULT_LGD = 0.90
+EAD_FACTOR = 0.72
+
+# Illustrative policy boundaries, not a real lender's
 PD_LOW_THRESHOLD = 0.15
 PD_HIGH_THRESHOLD = 0.35
-DEFAULT_LGD = 0.90   # Unsecured personal loans: ~10% empirical recovery
-
-EXCLUDE_COLS = [
-    "default", "fico_band", "dti_band", "income_band", "loan_status",
-]
+SEGMENTS = ["Low", "Medium", "High"]
+SEGMENT_COLORS = {"Low": "#4CAF50", "Medium": "#FF9800", "High": "#E53935"}
 
 
-# ─────────────────────────────────────────────
-# Core EL functions
-# ─────────────────────────────────────────────
+def exposure_at_default(loan_amnt):
+    """Expected balance still owed if the loan defaults."""
+    return loan_amnt * EAD_FACTOR
 
-def compute_expected_loss(
-    pd_probs: np.ndarray,
-    loan_amnt: np.ndarray,
-    lgd: float = DEFAULT_LGD,
-) -> np.ndarray:
-    """
-    Compute Expected Loss per loan.
 
-    EL = PD × LGD × EAD
-
-    Parameters
-    ----------
-    pd_probs  : array of PD values (0–1)
-    loan_amnt : array of loan amounts (EAD proxy)
-    lgd       : Loss Given Default (default 0.90)
-
-    Returns
-    -------
-    np.ndarray of EL values ($)
-    """
-    return pd_probs * lgd * loan_amnt
+def compute_expected_loss(pd_probs, loan_amnt, lgd: float = DEFAULT_LGD):
+    """Expected Loss in dollars, per loan."""
+    return pd_probs * lgd * exposure_at_default(loan_amnt)
 
 
 def assign_risk_segment(pd_prob: float) -> str:
-    """Assign Low / Medium / High risk segment based on PD."""
     if pd_prob < PD_LOW_THRESHOLD:
         return "Low"
-    elif pd_prob < PD_HIGH_THRESHOLD:
-        return "Medium"
-    else:
-        return "High"
+    return "Medium" if pd_prob < PD_HIGH_THRESHOLD else "High"
 
 
 def recommendation(pd_prob: float) -> str:
-    """Return Approve / Review / Reject decision."""
-    if pd_prob < PD_LOW_THRESHOLD:
-        return "✅ Approve"
-    elif pd_prob < PD_HIGH_THRESHOLD:
-        return "🔍 Review"
-    else:
-        return "❌ Reject"
+    return {"Low": "✅ Approve", "Medium": "🔍 Review", "High": "❌ Reject"}[
+        assign_risk_segment(pd_prob)
+    ]
 
 
-def single_loan_el(
-    pd_prob: float,
-    loan_amnt: float,
-    lgd: float = DEFAULT_LGD,
-) -> dict:
-    """
-    Full EL breakdown for one loan.
-
-    Returns
-    -------
-    dict with pd, lgd, ead, el, risk_segment, decision
-    """
-    ead = loan_amnt
-    el = pd_prob * lgd * ead
+def single_loan_el(pd_prob: float, loan_amnt: float, lgd: float = DEFAULT_LGD) -> dict:
+    """Expected Loss breakdown for one loan."""
+    el = compute_expected_loss(pd_prob, loan_amnt, lgd)
     return {
-        "PD": pd_prob,
-        "LGD": lgd,
-        "EAD ($)": ead,
+        "PD": pd_prob, "LGD": lgd, "EAD ($)": exposure_at_default(loan_amnt),
         "Expected Loss ($)": el,
-        "EL Rate (%)": el / ead * 100 if ead > 0 else 0,
+        "EL Rate (% of loan)": el / loan_amnt * 100 if loan_amnt > 0 else 0.0,
         "Risk Segment": assign_risk_segment(pd_prob),
         "Decision": recommendation(pd_prob),
     }
 
 
-# ─────────────────────────────────────────────
-# Portfolio-level aggregation
-# ─────────────────────────────────────────────
-
-def build_portfolio_df(
-    model,
-    feature_names: list,
-    df: pd.DataFrame,
-    lgd: float = DEFAULT_LGD,
-) -> pd.DataFrame:
-    """
-    Add PD, risk segment, and EL columns to the portfolio dataframe.
-    """
-    obj_cols = df.select_dtypes(include=["object", "category"]).columns.tolist()
-    drop = [c for c in EXCLUDE_COLS + obj_cols if c in df.columns]
-
-    X = pd.DataFrame(0.0, index=df.index, columns=feature_names)
-    common = [c for c in feature_names if c in df.columns and c not in drop]
-    X[common] = df[common].values
-    X = X.fillna(0.0)  # fill any NaNs from real data with 0 (safe for all models)
-
+def build_portfolio_df(model, df: pd.DataFrame, lgd: float = DEFAULT_LGD) -> pd.DataFrame:
+    """Add pd_prob, risk_segment and expected_loss to a set of loans."""
+    from src.predict import predict_pd
     df = df.copy()
-    df["pd_prob"] = model.predict_proba(X)[:, 1]
-    df["risk_segment"] = df["pd_prob"].apply(assign_risk_segment)
-    df["lgd"] = lgd
-    df["ead"] = df.get("loan_amnt", df.get("funded_amnt", 10_000))
-    df["expected_loss"] = compute_expected_loss(
-        df["pd_prob"].values, df["ead"].values, lgd
+    df["pd_prob"] = predict_pd(model, df)
+    df["risk_segment"] = pd.cut(
+        df["pd_prob"], [-np.inf, PD_LOW_THRESHOLD, PD_HIGH_THRESHOLD, np.inf],
+        labels=SEGMENTS, right=False,
     )
+    df["expected_loss"] = compute_expected_loss(df["pd_prob"], df["loan_amnt"], lgd)
     return df
 
 
-def portfolio_summary(df_portfolio: pd.DataFrame) -> dict:
-    """High-level portfolio KPIs."""
-    total_loans = len(df_portfolio)
-    total_exposure = df_portfolio["ead"].sum()
-    total_el = df_portfolio["expected_loss"].sum()
-    avg_pd = df_portfolio["pd_prob"].mean()
-    default_rate = (df_portfolio.get("default", pd.Series(dtype=float)) == 1).mean()
-
+def portfolio_summary(df: pd.DataFrame) -> dict:
+    lent, el = float(df["loan_amnt"].sum()), float(df["expected_loss"].sum())
     return {
-        "total_loans": total_loans,
-        "total_exposure": total_exposure,
-        "total_expected_loss": total_el,
-        "el_rate_pct": total_el / total_exposure * 100 if total_exposure > 0 else 0,
-        "avg_pd": avg_pd,
-        "default_rate": default_rate,
+        "total_loans": len(df), "total_lent": lent, "total_expected_loss": el,
+        "el_rate_pct": el / lent * 100, "avg_pd": float(df["pd_prob"].mean()),
+        "default_rate": float(df["default"].mean()),
     }
 
 
-def risk_segmentation_table(df_portfolio: pd.DataFrame) -> pd.DataFrame:
-    """
-    Portfolio EL broken down by risk segment (Low / Medium / High).
-
-    Returns a summary DataFrame.
-    """
-    grp = df_portfolio.groupby("risk_segment").agg(
-        Loans=("pd_prob", "count"),
-        Avg_PD=("pd_prob", "mean"),
-        Total_Exposure=("ead", "sum"),
-        Total_EL=("expected_loss", "sum"),
-    ).reset_index()
-
-    grp["EL_Rate_%"] = grp["Total_EL"] / grp["Total_Exposure"] * 100
-    grp["Avg_PD"] = grp["Avg_PD"].round(4)
-    grp["EL_Rate_%"] = grp["EL_Rate_%"].round(2)
-    grp.columns = [
-        "Risk Segment", "# Loans", "Avg PD",
-        "Total Exposure ($)", "Expected Loss ($)", "EL Rate (%)",
-    ]
-
-    # Sort order
-    order = {"Low": 0, "Medium": 1, "High": 2}
-    grp["_ord"] = grp["Risk Segment"].map(order)
-    grp = grp.sort_values("_ord").drop(columns="_ord").reset_index(drop=True)
-    return grp
+def risk_segmentation_table(df: pd.DataFrame) -> pd.DataFrame:
+    """Loans, predicted PD, actual default rate and Expected Loss by segment."""
+    table = df.groupby("risk_segment", observed=False).agg(**{
+        "# Loans": ("pd_prob", "size"),
+        "Avg PD": ("pd_prob", "mean"),
+        "Actual Default Rate": ("default", "mean"),
+        "Total Lent ($)": ("loan_amnt", "sum"),
+        "Expected Loss ($)": ("expected_loss", "sum"),
+    })
+    table["EL Rate"] = table["Expected Loss ($)"] / table["Total Lent ($)"]
+    return table.rename_axis("Risk Segment").reset_index()
 
 
-def plot_el_by_segment(df_portfolio: pd.DataFrame) -> None:
-    """Bar chart of Expected Loss by risk segment."""
-    seg_grp = df_portfolio.groupby("risk_segment")["expected_loss"].sum()
-    seg_order = [s for s in ["Low", "Medium", "High"] if s in seg_grp.index]
-    seg_grp = seg_grp.loc[seg_order]
+def lgd_sensitivity(pd_prob: float, loan_amnt: float, lgd_range=(0.5, 1.0)) -> pd.DataFrame:
+    """Expected Loss for one loan across a range of LGD assumptions."""
+    lgds = np.linspace(*lgd_range, 11)
+    return pd.DataFrame({
+        "LGD": lgds, "EL ($)": [compute_expected_loss(pd_prob, loan_amnt, v) for v in lgds],
+    })
 
-    colors = {"Low": "#4CAF50", "Medium": "#FF9800", "High": "#E53935"}
+
+def plot_el_by_segment(df: pd.DataFrame) -> None:
+    totals = df.groupby("risk_segment", observed=False)["expected_loss"].sum() / 1e6
     fig, ax = plt.subplots(figsize=(7, 5))
-    bars = ax.bar(
-        seg_grp.index,
-        seg_grp.values / 1e6,
-        color=[colors[s] for s in seg_grp.index],
-        edgecolor="white", width=0.5,
-    )
-    ax.bar_label(bars, fmt="$%.1fM", padding=5, fontsize=10, fontweight="bold")
-    ax.set_title("Portfolio Expected Loss by Risk Segment",
-                 fontsize=13, fontweight="bold", pad=12)
-    ax.set_xlabel("Risk Segment")
-    ax.set_ylabel("Expected Loss ($ Millions)")
-    ax.set_ylim(0, seg_grp.max() / 1e6 * 1.25)
+    bars = ax.bar(SEGMENTS, totals.reindex(SEGMENTS),
+                  color=[SEGMENT_COLORS[s] for s in SEGMENTS], width=0.5)
+    ax.bar_label(bars, fmt="$%.1fM", padding=5)
+    ax.set(title="Expected Loss by Risk Segment (test set)", xlabel="Risk segment",
+           ylabel="Expected Loss ($ millions)")
+    ax.margins(y=0.15)
     fig.tight_layout()
-    path = os.path.join(FIG_DIR, "el_by_segment.png")
-    fig.savefig(path, dpi=150, bbox_inches="tight")
+    fig.savefig(os.path.join(FIG_DIR, "el_by_segment.png"), dpi=150)
     plt.close(fig)
-    print(f"📊  EL by segment chart saved → {path}")
 
 
-def plot_pd_distribution(df_portfolio: pd.DataFrame) -> None:
-    """Histogram of PD distribution across portfolio."""
+def plot_pd_distribution(df: pd.DataFrame) -> None:
     fig, ax = plt.subplots(figsize=(9, 5))
-    ax.hist(df_portfolio["pd_prob"], bins=50, color="#1565C0", edgecolor="white",
-            alpha=0.8)
-    ax.axvline(PD_LOW_THRESHOLD, color="#4CAF50", linewidth=2,
-               linestyle="--", label=f"Low/Medium threshold ({PD_LOW_THRESHOLD})")
-    ax.axvline(PD_HIGH_THRESHOLD, color="#E53935", linewidth=2,
-               linestyle="--", label=f"Medium/High threshold ({PD_HIGH_THRESHOLD})")
-    ax.set_title("Portfolio PD Distribution", fontsize=13, fontweight="bold", pad=12)
-    ax.set_xlabel("Probability of Default")
-    ax.set_ylabel("Number of Loans")
-    ax.legend(fontsize=9)
+    ax.hist(df["pd_prob"], bins=50, color="#1565C0", edgecolor="white")
+    for x, seg in ((PD_LOW_THRESHOLD, "Low"), (PD_HIGH_THRESHOLD, "High")):
+        ax.axvline(x, color=SEGMENT_COLORS[seg], ls="--", label=f"Threshold {x:.0%}")
+    ax.set(title="Predicted default probability (test set)",
+           xlabel="Probability of default", ylabel="Number of loans")
+    ax.legend()
     fig.tight_layout()
-    path = os.path.join(FIG_DIR, "pd_distribution.png")
-    fig.savefig(path, dpi=150, bbox_inches="tight")
+    fig.savefig(os.path.join(FIG_DIR, "pd_distribution.png"), dpi=150)
     plt.close(fig)
-    print(f"📊  PD distribution chart saved → {path}")
 
-
-# ─────────────────────────────────────────────
-# Sensitivity analysis
-# ─────────────────────────────────────────────
-
-def lgd_sensitivity(pd_prob: float, ead: float, lgd_range=(0.5, 1.0)) -> pd.DataFrame:
-    """
-    Show how EL changes across a range of LGD assumptions for one loan.
-
-    Used in the dashboard LGD sensitivity slider.
-    """
-    lgd_vals = np.linspace(lgd_range[0], lgd_range[1], 11)
-    rows = [
-        {"LGD": lgd, "EL ($)": pd_prob * lgd * ead}
-        for lgd in lgd_vals
-    ]
-    return pd.DataFrame(rows)
-
-
-# ─────────────────────────────────────────────
-# Main
-# ─────────────────────────────────────────────
 
 def run_expected_loss():
+    """Score the held-out test loans and save the portfolio summary."""
+    from src.predict import load_model
+    from src.train import TEST_PATH
     print("=" * 55)
     print("  Credit Risk — Expected Loss Engine")
     print("=" * 55)
 
-    model_path = os.path.join(MODELS_DIR, "best_model.joblib")
-    feature_path = os.path.join(MODELS_DIR, "feature_names.json")
+    portfolio = build_portfolio_df(load_model(), pd.read_csv(TEST_PATH))
+    kpis = portfolio_summary(portfolio)
+    table = risk_segmentation_table(portfolio)
+    print(f"  Loans          : {kpis['total_loans']:,}")
+    print(f"  Total lent     : ${kpis['total_lent']:,.0f}")
+    print(f"  Expected Loss  : ${kpis['total_expected_loss']:,.0f} "
+          f"({kpis['el_rate_pct']:.2f}% of lending)")
+    print(f"  Avg PD         : {kpis['avg_pd']:.2%} (actual {kpis['default_rate']:.2%})\n")
+    print(table.to_string(index=False))
 
-    if not os.path.exists(model_path):
-        raise FileNotFoundError(
-            f"Model not found at {model_path}. Run src/train.py first."
-        )
-
-    model = joblib.load(model_path)
-    with open(feature_path) as f:
-        feature_names = json.load(f)
-
-    data_path = DATA_PATH if os.path.exists(DATA_PATH) else CLEAN_PATH
-    print(f"Loading data from {data_path} …")
-    df = pd.read_csv(data_path, low_memory=False, nrows=50_000)
-
-    print("Computing portfolio EL …")
-    df_portfolio = build_portfolio_df(model, feature_names, df)
-    kpis = portfolio_summary(df_portfolio)
-
-    print("\n📊  PORTFOLIO SUMMARY")
-    print(f"  Total Loans      : {kpis['total_loans']:,}")
-    print(f"  Total Exposure   : ${kpis['total_exposure']:>15,.0f}")
-    print(f"  Total EL         : ${kpis['total_expected_loss']:>15,.0f}")
-    print(f"  EL Rate          : {kpis['el_rate_pct']:.2f}%")
-    print(f"  Avg PD           : {kpis['avg_pd']:.2%}")
-
-    seg_table = risk_segmentation_table(df_portfolio)
-    print("\n📋  RISK SEGMENTATION TABLE")
-    print(seg_table.to_string(index=False))
-
-    # Example single loan
-    ex = single_loan_el(pd_prob=0.25, loan_amnt=15_000)
-    print("\n💡  EXAMPLE SINGLE LOAN (PD=25%, Loan=$15,000, LGD=90%)")
-    for k, v in ex.items():
-        if isinstance(v, float):
-            print(f"  {k:25s}: {v:>12.4f}")
-        else:
-            print(f"  {k:25s}: {v}")
-
-    plot_el_by_segment(df_portfolio)
-    plot_pd_distribution(df_portfolio)
-
-    print("\n✅  Expected Loss engine complete.")
+    with open(SUMMARY_PATH, "w") as f:
+        json.dump({"summary": kpis, "segments": json.loads(table.to_json(orient="records"))},
+                  f, indent=2)
+    plot_el_by_segment(portfolio)
+    plot_pd_distribution(portfolio)
+    print("\n✅  Expected Loss complete.")
+    return portfolio
 
 
 if __name__ == "__main__":

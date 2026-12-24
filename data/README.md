@@ -1,6 +1,6 @@
 # Dataset — LendingClub Loan Data
 
-The raw dataset is **not included** in this repository due to its large size (~1.3 GB).
+The raw dataset is **not included** in this repository due to its large size (1.6 GB).
 
 ## Download Instructions
 
@@ -45,9 +45,9 @@ mv data/accepted_2007_to_2018Q4.csv data/loan.csv
 |----------|-------|
 | Source | LendingClub via Kaggle |
 | Coverage | 2007 – 2018 Q4 |
-| Rows (approx.) | ~890,000 – 2,260,000 |
-| Columns | 140+ |
-| File size | ~1.3 GB (CSV) |
+| Rows (approx.) | 2,260,701 |
+| Columns | 151 |
+| File size | 1.6 GB (CSV) |
 
 ## Key Variables Used
 
@@ -55,10 +55,8 @@ mv data/accepted_2007_to_2018Q4.csv data/loan.csv
 |--------|-------------|
 | `loan_status` | Target variable (Fully Paid / Charged Off) |
 | `loan_amnt` | Requested loan amount |
-| `funded_amnt` | Actually funded amount |
 | `int_rate` | Interest rate (%) |
 | `term` | Loan term (36 or 60 months) |
-| `grade` / `sub_grade` | LendingClub assigned risk grade |
 | `annual_inc` | Borrower annual income |
 | `dti` | Debt-to-income ratio |
 | `fico_range_low` | Lower bound of FICO score at origination |
@@ -72,5 +70,4 @@ mv data/accepted_2007_to_2018Q4.csv data/loan.csv
 ## ⚠️ Important Notes
 
 - **Do NOT upload** `loan.csv` or any raw data file to GitHub — it is listed in `.gitignore`
-- The `recoveries` column is available but is **post-origination data** — it is excluded from predictive features; it is only used for LGD estimation
-- `last_fico_range_low/high` columns are also **excluded** (post-origination FICO)
+- The pipeline reads only columns known when the loan was issued. Payments, recoveries, hardship and settlement flags, and `last_fico_range_*` are never loaded. See `POST_ORIGINATION_COLS` in `src/data_preprocessing.py`.

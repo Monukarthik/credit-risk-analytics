@@ -1,11 +1,13 @@
 # Credit Risk & Expected Loss Analytics Platform
 
-[![Python](https://img.shields.io/badge/Python-3.10%2B-blue?logo=python)](https://www.python.org/)
-[![XGBoost](https://img.shields.io/badge/XGBoost-2.0%2B-orange)](https://xgboost.readthedocs.io/)
+[![Python](https://img.shields.io/badge/Python-3.11%2B-blue?logo=python)](https://www.python.org/)
+[![XGBoost](https://img.shields.io/badge/XGBoost-2.1%2B-orange)](https://xgboost.readthedocs.io/)
 [![SHAP](https://img.shields.io/badge/SHAP-Explainability-green)](https://shap.readthedocs.io/)
 [![Streamlit](https://img.shields.io/badge/Streamlit-Dashboard-red?logo=streamlit)](https://streamlit.io/)
-[![scikit-learn](https://img.shields.io/badge/scikit--learn-1.4%2B-F7931E?logo=scikit-learn)](https://scikit-learn.org/)
+[![scikit-learn](https://img.shields.io/badge/scikit--learn-1.5%2B-F7931E?logo=scikit-learn)](https://scikit-learn.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+
+**Credit risk modelling and loan default prediction in Python.** This project estimates each borrower's probability of default (PD) with machine learning, explains the prediction with SHAP, and turns it into Expected Loss (PD × LGD × EAD) in an interactive Streamlit dashboard.
 
 > ⚠️ **Disclaimer**: This is a **portfolio analytics and research model** built for educational purposes. It is **not** a production lending decision system and should not be used to make actual credit decisions.
 
@@ -17,34 +19,66 @@ An end-to-end credit risk analytics framework that answers the core question fac
 
 > *"Should we approve this loan, how risky is the borrower, and what is our potential Expected Loss?"*
 
-Built on the public **LendingClub** historical loan dataset (~890,000 observations, 75+ variables, 2007–2018), this project covers the **complete Basel II-aligned credit risk pipeline**:
+Built on the public **LendingClub** accepted-loans dataset (2.26 million loans issued 2007–2018, of which about 1.35 million had a known final outcome).
 
 ```
-Raw Data → Preprocessing → Feature Engineering → PD Model → Risk Segmentation → EL Engine → Dashboard
+Raw data → Preprocessing → Feature engineering → PD model → SHAP → Expected Loss → Dashboard
 ```
 
 ---
 
-## Key Results
+## Results
 
-### Model Comparison (Test Set — 87,892 loans, 20% default rate)
+Everything between the markers below is written by `src/report.py` from the saved run. No metric is typed by hand.
 
-| Model | ROC-AUC | PR-AUC | F1 (Optimal) | Brier Score |
-|-------|---------|--------|--------------|-------------|
-| **Logistic Regression** ⭐ | **0.7886** | **0.5771** | **0.5086** | 0.1780 |
-| XGBoost | 0.7869 | 0.5773 | 0.5147 | **0.1607** |
-| Random Forest | 0.7819 | 0.5404 | 0.5041 | 0.1821 |
-| Decision Tree | 0.7666 | 0.5426 | 0.4963 | 0.1851 |
+<!-- RESULTS:START -->
+Trained on 943,669 loans, tuned on 202,215 and tested on 202,215 held-out loans (1,348,099 completed loans in total, 20.0% default rate, 40 features).
 
-> Accuracy intentionally de-emphasized — credit models are evaluated on **discrimination power (ROC-AUC)**, **precision-recall tradeoff (PR-AUC)**, and **calibration (Brier Score)** under class imbalance.
+### Model comparison (test set)
 
-### Portfolio Expected Loss Summary (100k Loan Sample)
+| Model | ROC-AUC | PR-AUC | F1 | Precision | Recall | Brier | Threshold |
+|---|---|---|---|---|---|---|---|
+| **XGBoost** ⭐ | 0.7325 | 0.4078 | 0.4472 | 0.3470 | 0.6286 | 0.1413 | 0.22 |
+| Random Forest | 0.7186 | 0.3879 | 0.4343 | 0.3263 | 0.6493 | 0.1442 | 0.21 |
+| Logistic Regression | 0.7172 | 0.3852 | 0.4347 | 0.3358 | 0.6161 | 0.1440 | 0.21 |
+| Decision Tree | 0.7043 | 0.3650 | 0.4226 | 0.3277 | 0.5947 | 0.1459 | 0.22 |
 
-| Risk Segment | # Loans | Avg PD | Total Exposure | Expected Loss | EL Rate |
-|-------------|---------|--------|----------------|---------------|---------|
-| 🟢 Low | 4,249 | 11.0% | $64.9M | $6.3M | 9.8% |
-| 🟡 Medium | 17,012 | 25.4% | $222.3M | $50.4M | 22.7% |
-| 🔴 High | 28,739 | 58.2% | $429.5M | $234.0M | 54.5% |
+⭐ Selected on validation ROC-AUC. Thresholds maximise F1 on the validation set. For reference, ranking borrowers by LendingClub's interest rate alone gives a test ROC-AUC of 0.6828.
+
+### Overfitting and calibration checks
+
+| Model | Train AUC | Validation AUC | Test AUC | Train − test | Mean predicted PD | Actual default rate |
+|---|---|---|---|---|---|---|
+| XGBoost | 0.7546 | 0.7303 | 0.7325 | +0.0221 | 19.97% | 19.98% |
+| Random Forest | 0.7343 | 0.7173 | 0.7186 | +0.0158 | 19.97% | 19.98% |
+| Logistic Regression | 0.7170 | 0.7157 | 0.7172 | -0.0001 | 19.96% | 19.98% |
+| Decision Tree | 0.7093 | 0.7031 | 0.7043 | +0.0050 | 20.00% | 19.98% |
+
+### Out-of-time check
+
+XGBoost retrained on 36-month loans issued 2007-2014 (337,996) and tested on those issued in 2015 (283,026): **ROC-AUC 0.7034**, mean predicted PD 12.63% vs actual 14.89%.
+
+### Expected Loss (test set)
+
+| Segment | Loans | Avg PD | Actual default rate | Total lent | Expected Loss | EL rate |
+|---|---|---|---|---|---|---|
+| Low | 89,093 | 8.6% | 8.5% | $1,169.4M | $64.4M | 5.5% |
+| Medium | 84,504 | 23.3% | 23.3% | $1,230.5M | $188.8M | 15.3% |
+| High | 28,618 | 45.7% | 45.8% | $516.3M | $154.1M | 29.9% |
+
+Total: $407.3M Expected Loss on $2,916.1M lent (14.0%).
+
+### Top risk drivers (mean |SHAP value|)
+
+1. `int_rate` — higher values increase risk
+2. `term` — higher values increase risk
+3. `dti` — higher values increase risk
+4. `acc_open_past_24mths` — higher values increase risk
+5. `loan_to_income` — higher values increase risk
+6. `tot_hi_cred_lim` — higher values reduce risk
+7. `home_ownership`
+8. `fico_avg` — higher values reduce risk
+<!-- RESULTS:END -->
 
 ---
 
@@ -52,126 +86,109 @@ Raw Data → Preprocessing → Feature Engineering → PD Model → Risk Segment
 
 ```
 credit-risk-analytics/
-│
-├── data/
-│   └── README.md                   ← Dataset download instructions (Kaggle)
-│
+├── data/README.md                  ← Dataset download instructions
 ├── src/
-│   ├── __init__.py
-│   ├── data_preprocessing.py       ← Cleaning, imputation, encoding, target creation
-│   ├── feature_engineering.py      ← FICO bands, DTI bands, loan-to-income ratio
-│   ├── train.py                    ← LR / DT / RF / XGBoost training & evaluation
-│   ├── predict.py                  ← Inference API for single-loan scoring
-│   ├── explainability.py           ← SHAP TreeExplainer global + local plots
-│   └── expected_loss.py            ← EL = PD × LGD × EAD engine + segmentation
-│
-├── dashboard/
-│   ├── app.py                      ← Streamlit multi-page entry point
-│   └── pages/
-│       ├── 1_Executive_Overview.py   ← KPI cards, portfolio summary
-│       ├── 2_Risk_Segmentation.py    ← Risk tier distribution + PD histogram
-│       ├── 3_Borrower_Analysis.py    ← Default rate by FICO, DTI, purpose, income
-│       ├── 4_Model_Performance.py    ← ROC/PR curves, confusion matrix, feature importance
-│       └── 5_Loan_Assessment.py      ← Live loan scorer + SHAP waterfall + EL output
-│
-├── models/                         ← Serialised model .pkl files (git-ignored)
-├── reports/
-│   ├── model_results.md
-│   └── figures/                    ← EDA, SHAP, ROC/PR, EL charts
-│
-├── run_pipeline.py                 ← One-command pipeline orchestrator
-├── requirements.txt
-├── README.md
-└── LICENSE
+│   ├── data_preprocessing.py       ← Column allowlist, target, parsing
+│   ├── feature_engineering.py      ← Derived features and EDA charts
+│   ├── preprocessor.py             ← Outlier capping, fitted on training data only
+│   ├── train.py                    ← Training, evaluation, out-of-time check
+│   ├── predict.py                  ← Scoring API
+│   ├── explainability.py           ← SHAP
+│   ├── expected_loss.py            ← EL = PD × LGD × EAD
+│   └── report.py                   ← Writes results into this README
+├── dashboard/                      ← Five-page Streamlit app
+├── notebooks/                      ← Walkthrough of each phase
+├── tests/                          ← Data, scoring and pipeline tests
+├── reports/model_results.md
+├── download_dataset.py
+├── run_pipeline.py                 ← Runs everything
+└── requirements.txt
 ```
 
 ---
 
 ## Methodology
 
-### Phase 1 — Data Preparation
+### How the data is prepared
 
-- **Missing-value analysis**: Drop columns with >40% missing; median imputation for numeric, mode for categorical
-- **Outlier capping**: Winsorize at 99th percentile for `annual_inc`, `dti`, `revol_bal`, `installment`
-- **Duplicate removal**: Exact row deduplication
-- **Target engineering**: Filter to completed loans (`Fully Paid` / `Charged Off`); map `Charged Off` + `Default` → 1 (bad), `Fully Paid` → 0 (good)
-- **Feature selection**: All post-origination variables (recovery amounts, total collected) dropped before training
-- **Class imbalance**: ~80% non-default, ~20% default (4:1 ratio) handled via `class_weight='balanced'` and `scale_pos_weight`
-- **Validation**: Final `validate_and_clean()` step asserts zero NaN/Inf in saved CSVs
+- **Application-time data only.** The model uses only columns known when the loan was issued. Payments, recoveries, hardship and settlement flags, and the borrower's latest FICO are excluded.
+- **Split first, fit second.** Data is split 70/15/15, stratified by outcome. Outlier caps, imputation, encoding and scaling are fitted on the training split only.
+- **Test set never used for choices.** XGBoost's tree count, the best model and the F1 threshold are all chosen on validation data.
+- **Deduplicated by loan ID**, so one loan cannot appear in two splits.
 
-### Phase 2 — Feature Engineering
+### How overfitting and underfitting are checked
 
-| Feature | Description |
-|---------|-------------|
-| `fico_avg` | Mean of `fico_range_low` and `fico_range_high` |
-| `fico_band` | Poor / Fair / Good / Very Good / Exceptional bands |
-| `dti_band` | Low (<15%) / Medium (15-30%) / High (>30%) |
-| `loan_to_income` | `loan_amnt / annual_inc` — affordability ratio |
-| `income_band` | Borrower income tier (<$40k to >$150k) |
+- Train, validation and test ROC-AUC are reported side by side.
+- Tree depth and leaf sizes are limited, and XGBoost stops adding trees when validation loss stops improving.
+- An out-of-time check trains on older loans and tests on newer ones.
+- Results are compared with a simple baseline: LendingClub's own interest rate.
 
-### Phase 3 — Model Comparison
+### Calibrated probabilities
 
-| Model | Key Hyperparameters |
-|-------|---------------------|
-| Logistic Regression | `C=0.1`, `class_weight='balanced'`, `solver='lbfgs'` |
-| Decision Tree | `max_depth=8`, `class_weight='balanced'` |
-| Random Forest | `n_estimators=300`, `class_weight='balanced'`, `max_features='sqrt'` |
-| XGBoost | `scale_pos_weight=3.99`, `eval_metric='aucpr'`, `max_depth=6` |
+Expected Loss needs probabilities that match real default rates, so the models are trained without class re-weighting. Re-weighting barely changes how borrowers are ranked, but it inflates every predicted probability. Class imbalance is handled by choosing the decision threshold on validation data instead.
 
-**Evaluation metrics**: ROC-AUC · PR-AUC · F1 (threshold-optimized on **validation set**, applied once to test) · Precision · Recall · Brier Score
+### Features
 
-> **Methodology note**: The decision threshold that maximises F1 is selected on the **validation set** (15% of data) and then applied once to the held-out **test set**. The imputer is fitted exclusively on training data.
+| Group | Details |
+|-------|---------|
+| Loan | amount, term, interest rate, instalment, purpose, application type |
+| Borrower | income, employment length, home ownership, income verification, DTI |
+| Credit file | FICO, utilisation, delinquencies, inquiries, account counts, balances and limits |
+| Derived | `fico_avg`, `loan_to_income`, `credit_history_years`, `emp_length_missing` |
 
-### Phase 4 — SHAP Explainability
+`grade` and `sub_grade` are left out because the interest rate already reflects them. ZIP code and state are left out because location can act as a proxy for protected characteristics.
 
-Uses `shap.TreeExplainer` on XGBoost (exact, fast, order-consistent).
+### Models
 
-Top risk drivers (by mean |SHAP value|):
-1. `int_rate` — higher rate → higher default risk
-2. `term` — 60-month loans default more than 36-month
-3. `dti` — debt-to-income ratio
-4. `revol_util` — revolving credit utilization
-5. `fico_avg` — FICO score (negative impact on default probability)
+| Model | Key settings |
+|-------|--------------|
+| Logistic Regression | `C=0.1` |
+| Decision Tree | `max_depth=8`, `min_samples_leaf=200` |
+| Random Forest | 300 trees, `max_depth=12`, `min_samples_leaf=50`, 25% of rows per tree |
+| XGBoost | `max_depth=5`, `learning_rate=0.05`, up to 1,500 trees with early stopping on validation loss |
 
----
-
-## Expected Loss Analytics Framework
+### Expected Loss
 
 ```
 EL = PD × LGD × EAD
 ```
 
-> ⚠️ **Scope note**: This is a **portfolio analytics and decision-support tool**, not a full IFRS 9 Expected Credit Loss implementation. LGD is a configurable assumption (not empirically estimated per loan from recovery data). EAD is proxied by `loan_amnt`. For a finance interview, describe this as "Expected Loss analytics" — not an IFRS 9 ECL model.
+| Component | Meaning | Value used |
+|-----------|---------|------------|
+| **PD** | Probability of default | Model output |
+| **LGD** | Share of the balance owed at default that is never recovered | 0.90 (charged-off loans in this dataset averaged 0.91) |
+| **EAD** | Balance still owed at default | 72% of the loan amount (average for charged-off loans in this dataset) |
 
-| Component | Definition | Estimation Method |
-|-----------|-----------|-------------------|
-| **PD** — Probability of Default | Likelihood borrower fails to repay | ML model `predict_proba` |
-| **LGD** — Loss Given Default | Fraction of exposure lost if default | Fixed assumption: 0.90 (configurable; reflects ~10% recovery rate on unsecured personal loans) |
-| **EAD** — Exposure at Default | Amount at risk at time of default | `loan_amnt` (conservative proxy for outstanding principal) |
+LGD and EAD are portfolio averages, not loan-level estimates. This is not an IFRS 9 Expected Credit Loss implementation.
 
-### Risk Segmentation & Illustrative Decision Rules
+| Segment | PD | Illustrative decision |
+|---------|----|-----------------------|
+| 🟢 Low | below 15% | ✅ Approve |
+| 🟡 Medium | 15% to 35% | 🔍 Manual review |
+| 🔴 High | 35% or more | ❌ Reject |
 
-> ⚙️ **These thresholds are illustrative policy boundaries** for portfolio analytics demonstration. They are not calibrated to a real lender's approval policy or derived from a cost-function optimisation. They are fully configurable for scenario analysis.
+These thresholds are illustrative and are not taken from a real lender.
 
-| Segment | PD Threshold | Decision |
-|---------|-------------|----------|
-| 🟢 Low Risk | PD < 0.15 | ✅ Approve |
-| 🟡 Medium Risk | 0.15 ≤ PD < 0.35 | 🔍 Manual Review |
-| 🔴 High Risk | PD ≥ 0.35 | ❌ Reject |
+### Limitations
+
+- **Accepted loans only.** The data covers people LendingClub approved, so results may not carry over to all applicants.
+- **Unfinished loans are excluded.** For recent years, the loans that already have an outcome are not a random sample of those issued.
+- **Default rates drift.** The out-of-time check shows how far predicted and actual rates move apart on newer loans. A live model would need regular recalibration.
+- **The interest rate is LendingClub's own risk assessment**, so part of the model's accuracy comes from their underwriting.
 
 ---
 
 ## Interactive Dashboard
 
-Five-page Streamlit dashboard — launch with `streamlit run dashboard/app.py`:
+Five-page Streamlit dashboard, using only loans held out from training — launch with `streamlit run dashboard/app.py`:
 
 | Page | Content |
 |------|---------|
-| **1. Executive Overview** | Total loans, exposure, default rate, portfolio EL — KPI summary cards |
+| **1. Executive Overview** | Loans, amount lent, Expected Loss, predicted vs actual default rate |
 | **2. Risk Segmentation** | Low/Medium/High distribution, PD histogram, EL by tier |
 | **3. Borrower Analysis** | Default rate by FICO band, DTI band, loan purpose, income band |
-| **4. Model Performance** | ROC/PR curves for all 4 models, confusion matrix, top feature importances |
-| **5. Individual Loan Assessment** | Live PD prediction, SHAP waterfall explanation, EL calculation, Approve/Review/Reject |
+| **4. Model Performance** | Metrics, overfitting checks, ROC/PR/calibration curves, confusion matrices, SHAP |
+| **5. Individual Loan Assessment** | Live PD prediction, SHAP explanation, EL calculation, Approve/Review/Reject |
 
 ---
 
@@ -205,14 +222,19 @@ Or see [`data/README.md`](data/README.md) for manual Kaggle download instruction
 
 ### 5. Run the full pipeline (one command)
 ```bash
-# Quick mode: 100k rows (~2 minutes)
+# Quick mode: random sample of 100k completed loans
 python run_pipeline.py --quick
 
-# Full dataset: ~890k rows
+# Full dataset
 python run_pipeline.py
 ```
 
-### 6. Launch the dashboard
+### 6. Run the tests
+```bash
+pytest
+```
+
+### 7. Launch the dashboard
 ```bash
 streamlit run dashboard/app.py
 # Opens at http://localhost:8501
@@ -222,42 +244,14 @@ streamlit run dashboard/app.py
 
 ## Dataset
 
-The raw dataset is not included due to size (~1.3 GB uncompressed).
+The raw dataset is not included due to size (1.6 GB uncompressed).
 
 | Property | Value |
 |----------|-------|
 | **Source** | LendingClub public loan data via [Kaggle](https://www.kaggle.com/datasets/wordsforthewise/lending-club) |
 | **Coverage** | 2007–2018 accepted loan applications |
-| **Size** | ~890,000 rows × 150+ columns |
+| **Size** | 2,260,701 rows × 151 columns |
 | **Key Variables** | `loan_amnt`, `int_rate`, `annual_inc`, `dti`, `fico_range_low`, `fico_range_high`, `purpose`, `term`, `emp_length`, `loan_status` |
-
----
-
-## Resume Bullets
-
-```
-Credit Risk & Expected Loss Analytics Platform | Python · XGBoost · SHAP · Streamlit
-
-• Built an end-to-end credit risk system on ~890k LendingClub loans achieving ROC-AUC 0.789
-  and PR-AUC 0.577 on a held-out test set under 4:1 class imbalance.
-
-• Compared LR, Decision Tree, Random Forest, and XGBoost across ROC-AUC, PR-AUC, F1,
-  Precision, Recall, and Brier Score; handled imbalance via class_weight='balanced' and
-  scale_pos_weight; selected best model using threshold-optimized F1.
-
-• Applied SHAP TreeExplainer to surface top risk drivers (int_rate, term, dti, revol_util)
-  and built a 5-page Streamlit dashboard covering portfolio KPIs, risk segmentation,
-  borrower analysis, model evaluation, and live loan scoring with EL = PD × LGD × EAD.
-```
-
----
-
-## Related Keywords
-
-`credit risk modelling` · `probability of default` · `expected loss` · `loss given default` ·
-`exposure at default` · `LendingClub` · `XGBoost credit scoring` · `SHAP explainability` ·
-`imbalanced classification` · `fintech machine learning` · `Basel II` · `loan default prediction` ·
-`Streamlit financial dashboard` · `credit scorecard`
 
 ---
 

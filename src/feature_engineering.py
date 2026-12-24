@@ -1,38 +1,44 @@
 """
 src/feature_engineering.py
-===========================
-Phase 2 — Feature Engineering & Exploratory Analysis.
+==========================
+Phase 2 - Feature engineering and exploratory charts.
 
-Creates derived features used across models and dashboard:
-  - fico_avg, fico_band
-  - dti_band
-  - credit_age_years
-  - loan_to_income
-  - Saves EDA charts to reports/figures/
+add_model_features() is the single definition of the derived model inputs. It is
+used for training, batch scoring and the dashboard form, so they cannot differ.
+add_bands() creates groupings for charts only; the model never sees them.
 
 Usage:
     python src/feature_engineering.py
 """
 
 import os
-import warnings
-import pandas as pd
-import numpy as np
+import sys
+
+import matplotlib
+matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import matplotlib.ticker as mticker
+import numpy as np
+import pandas as pd
 import seaborn as sns
 
-try:
-    from src.data_preprocessing import validate_and_clean
-except ImportError:
-    from data_preprocessing import validate_and_clean
-
-warnings.filterwarnings("ignore")
-
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if BASE_DIR not in sys.path:
+    sys.path.insert(0, BASE_DIR)
+
+from src.data_preprocessing import RAW_CATEGORICAL, RAW_NUMERIC
+
 CLEAN_PATH = os.path.join(BASE_DIR, "data", "loan_clean.csv")
+FEATURES_PATH = os.path.join(BASE_DIR, "data", "loan_features.csv")
 FIG_DIR = os.path.join(BASE_DIR, "reports", "figures")
 os.makedirs(FIG_DIR, exist_ok=True)
+
+# ─── Model inputs ────────────────────────────
+NUMERIC_FEATURES = [
+    c for c in RAW_NUMERIC if c not in ("fico_range_low", "fico_range_high")
+] + ["fico_avg", "loan_to_income", "credit_history_years", "emp_length_missing"]
+CATEGORICAL_FEATURES = list(RAW_CATEGORICAL)
+FEATURES = NUMERIC_FEATURES + CATEGORICAL_FEATURES
 
 # ─── Aesthetic config ────────────────────────
 sns.set_theme(style="darkgrid", palette="muted")
@@ -46,44 +52,35 @@ NEUTRAL_COLOR = "#1565C0"
 # Feature creation
 # ─────────────────────────────────────────────
 
-def add_derived_features(df: pd.DataFrame) -> pd.DataFrame:
-    """Add engineered features to the cleaned dataframe."""
-
-    # FICO average (if raw columns still present)
-    if "fico_range_low" in df.columns and "fico_range_high" in df.columns:
+def add_model_features(df: pd.DataFrame) -> pd.DataFrame:
+    """Add the derived model inputs. Row-wise only: nothing is estimated."""
+    df = df.copy()
+    if {"fico_range_low", "fico_range_high"} <= set(df.columns):
         df["fico_avg"] = (df["fico_range_low"] + df["fico_range_high"]) / 2
-    elif "fico_avg" not in df.columns:
-        df["fico_avg"] = np.nan
+    income = df["annual_inc"].where(df["annual_inc"] > 0)
+    df["loan_to_income"] = df["loan_amnt"] / income
+    # No stated employment is informative, so it must not look like the median
+    if "emp_length" in df.columns:
+        df["emp_length_missing"] = df["emp_length"].isna().astype("float32")
+    return df
 
-    # FICO band
-    bins = [300, 579, 669, 739, 799, 850]
-    labels = ["Poor\n(<580)", "Fair\n(580–669)", "Good\n(670–739)",
-              "Very Good\n(740–799)", "Exceptional\n(800+)"]
-    df["fico_band"] = pd.cut(df["fico_avg"], bins=bins, labels=labels, right=True)
 
-    # DTI band
-    df["dti_band"] = pd.cut(
-        df["dti"],
-        bins=[-np.inf, 15, 30, np.inf],
-        labels=["Low\n(<15%)", "Medium\n(15–30%)", "High\n(>30%)"],
+def add_bands(df: pd.DataFrame) -> pd.DataFrame:
+    """Add FICO / DTI / income bands for charts (not model inputs)."""
+    df = df.copy()
+    df["fico_band"] = pd.cut(
+        df["fico_avg"], bins=[300, 580, 670, 740, 800, 851], right=False,
+        labels=["Poor (<580)", "Fair (580-669)", "Good (670-739)",
+                "Very Good (740-799)", "Exceptional (800+)"],
     )
-
-    # Loan-to-income ratio
-    if "annual_inc" in df.columns and df["annual_inc"].gt(0).any():
-        df["loan_to_income"] = df["loan_amnt"] / df["annual_inc"].replace(0, np.nan)
-    else:
-        df["loan_to_income"] = np.nan
-
-    # Income band
-    if "annual_inc" in df.columns:
-        df["income_band"] = pd.cut(
-            df["annual_inc"],
-            bins=[0, 40000, 70000, 100000, 150000, np.inf],
-            labels=["<$40k", "$40–70k", "$70–100k", "$100–150k", ">$150k"],
-        )
-
-    print("✅  Derived features added: fico_avg, fico_band, dti_band, "
-          "loan_to_income, income_band")
+    df["dti_band"] = pd.cut(
+        df["dti"], bins=[-np.inf, 15, 30, np.inf],
+        labels=["Low (<=15%)", "Medium (15-30%)", "High (>30%)"],
+    )
+    df["income_band"] = pd.cut(
+        df["annual_inc"], bins=[0, 40_000, 70_000, 100_000, 150_000, np.inf],
+        labels=["<=$40k", "$40-70k", "$70-100k", "$100-150k", ">$150k"],
+    )
     return df
 
 
@@ -140,9 +137,8 @@ def plot_default_by_dti(df: pd.DataFrame) -> None:
     _save(fig, "default_rate_by_dti.png")
 
 
-def plot_default_by_purpose(df: pd.DataFrame, raw_df: pd.DataFrame = None) -> None:
+def plot_default_by_purpose(df: pd.DataFrame) -> None:
     """Default rate by loan purpose — horizontal bar chart."""
-    # Try to use the raw string purpose from a pre-encoded frame
     purpose_col = "purpose"
     if purpose_col not in df.columns:
         return
@@ -190,7 +186,8 @@ def plot_loan_amount_distribution(df: pd.DataFrame) -> None:
     for val, label, color in [(0, "Non-Default", SAFE_COLOR),
                                (1, "Default", DEFAULT_COLOR)]:
         subset = df.loc[df["default"] == val, "loan_amnt"]
-        subset.plot.kde(ax=ax, label=label, color=color, linewidth=2.2)
+        subset = subset.sample(min(20_000, len(subset)), random_state=42)
+        sns.kdeplot(x=subset, ax=ax, label=label, color=color, linewidth=2.2)
     ax.set_title("Loan Amount Distribution by Default Status",
                  fontsize=13, fontweight="bold", pad=12)
     ax.set_xlabel("Loan Amount ($)", fontsize=11)
@@ -270,19 +267,13 @@ def run_feature_engineering() -> pd.DataFrame:
             "Run src/data_preprocessing.py first."
         )
 
-    df = pd.read_csv(CLEAN_PATH, low_memory=False)
-    print(f"Loaded {len(df):,} rows × {df.shape[1]} columns")
+    df = add_model_features(pd.read_csv(CLEAN_PATH))
+    print(f"Loaded {len(df):,} rows")
+    generate_all_eda_charts(add_bands(df))
 
-    df = add_derived_features(df)
-    generate_all_eda_charts(df)
-
-    # Clean NaNs introduced by derived features
-    df = validate_and_clean(df, label="loan_features.csv")
-
-    # Save enriched dataset
-    enriched_path = os.path.join(BASE_DIR, "data", "loan_features.csv")
-    df.to_csv(enriched_path, index=False)
-    print(f"\n✅  Feature-enriched dataset saved to {enriched_path}")
+    df = df[FEATURES + ["default", "issue_year"]]
+    df.to_csv(FEATURES_PATH, index=False)
+    print(f"\n✅  Model dataset saved to {FEATURES_PATH}")
     return df
 
 

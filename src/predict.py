@@ -1,218 +1,87 @@
 """
 src/predict.py
 ==============
-Inference API — used by the Streamlit dashboard and notebooks
-to make predictions from the saved best model.
+Scoring API used by the pipeline and the dashboard.
 
-Usage (standalone):
+Fields you do not supply are treated as MISSING and filled by the imputer learned
+in training. They are never set to 0, which would describe an impossible borrower.
+
+Usage:
     python src/predict.py
-
-Usage (imported):
-    from src.predict import load_model_artifacts, predict_single
 """
 
 import os
-import json
-import warnings
+import sys
+
 import joblib
 import numpy as np
 import pandas as pd
 
-warnings.filterwarnings("ignore")
-
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if BASE_DIR not in sys.path:
+    sys.path.insert(0, BASE_DIR)
+
+from src.expected_loss import assign_risk_segment, recommendation
+from src.feature_engineering import add_model_features
+from src.train import to_model_frame
+
 MODELS_DIR = os.path.join(BASE_DIR, "models")
 
 
-# ─────────────────────────────────────────────
-# Model loading (cached in dashboard)
-# ─────────────────────────────────────────────
-
-def load_model_artifacts() -> tuple:
-    """
-    Load the best trained model and feature list.
-
-    Returns
-    -------
-    (model, feature_names)
-    """
-    model_path = os.path.join(MODELS_DIR, "best_model.joblib")
-    feature_path = os.path.join(MODELS_DIR, "feature_names.json")
-
-    if not os.path.exists(model_path):
-        raise FileNotFoundError(
-            f"Model not found at {model_path}. "
-            "Run src/train.py first."
-        )
-
-    model = joblib.load(model_path)
-    with open(feature_path) as f:
-        feature_names = json.load(f)
-
-    return model, feature_names
+def load_model(name: str = "best_model"):
+    """Load a saved pipeline (preprocessing + classifier)."""
+    path = os.path.join(MODELS_DIR, f"{name}.joblib")
+    if not os.path.exists(path):
+        raise FileNotFoundError(f"Model not found at {path}. Run `python run_pipeline.py`.")
+    return joblib.load(path)
 
 
-# ─────────────────────────────────────────────
-# Prediction helpers
-# ─────────────────────────────────────────────
-
-def predict_proba_batch(model, X: pd.DataFrame) -> np.ndarray:
-    """Return PD (probability of default) for a batch of loans."""
-    return model.predict_proba(X)[:, 1]
+def predict_pd(model, df: pd.DataFrame) -> np.ndarray:
+    """Probability of default for each row."""
+    return model.predict_proba(to_model_frame(df))[:, 1]
 
 
-def predict_single(
-    model,
-    feature_names: list,
-    loan_amnt: float,
-    annual_inc: float,
-    dti: float,
-    int_rate: float,
-    fico_low: float,
-    term: float = 36,
-    revol_util: float = 50.0,
-    delinq_2yrs: float = 0,
-    open_acc: float = 10,
-    pub_rec: float = 0,
-    inq_last_6mths: float = 0,
-    **extra_features,
-) -> dict:
-    """
-    Predict PD for a single borrower.
+def monthly_installment(loan_amnt: float, int_rate: float, term: int) -> float:
+    """Standard amortising payment."""
+    r = int_rate / 1200
+    return loan_amnt / term if r == 0 else loan_amnt * r / (1 - (1 + r) ** -term)
 
-    Returns a dict with:
-      - pd_prob       : float (0–1)
-      - risk_segment  : str ("Low" / "Medium" / "High")
-      - decision      : str ("Approve" / "Review" / "Reject")
-      - input_df      : pd.DataFrame (for SHAP)
-    """
-    # Build a single-row dataframe with all expected features, defaulting to 0
-    row = dict.fromkeys(feature_names, 0.0)
 
-    # Fill known inputs
-    row.update({
-        "loan_amnt": loan_amnt,
-        "funded_amnt": loan_amnt,
-        "annual_inc": annual_inc,
-        "dti": dti,
-        "int_rate": int_rate,
-        "fico_range_low": fico_low,
-        "fico_avg": fico_low + 5,  # midpoint approximation
-        "term": term,
-        "revol_util": revol_util,
-        "delinq_2yrs": delinq_2yrs,
-        "open_acc": open_acc,
-        "pub_rec": pub_rec,
-        "inq_last_6mths": inq_last_6mths,
-        "loan_to_income": loan_amnt / max(annual_inc, 1),
-        "installment": (loan_amnt * (int_rate / 1200)) / (
-            1 - (1 + int_rate / 1200) ** -term
-        ) if int_rate > 0 else loan_amnt / term,
-    })
+def build_applicant(*, loan_amnt, annual_inc, dti, int_rate, fico, term=36,
+                    **other_features) -> pd.DataFrame:
+    """One-row frame for a single applicant. `other_features` are optional."""
+    unknown = set(other_features) - set(to_model_frame(pd.DataFrame()).columns)
+    if unknown:
+        raise ValueError(f"Unknown features: {sorted(unknown)}")
+    row = {
+        "loan_amnt": loan_amnt, "annual_inc": annual_inc, "dti": dti,
+        "int_rate": int_rate, "fico_avg": fico, "term": term,
+        "installment": monthly_installment(loan_amnt, int_rate, term),
+        **other_features,
+    }
+    return to_model_frame(add_model_features(pd.DataFrame([row])))
 
-    # Override with any extra features provided
-    for k, v in extra_features.items():
-        if k in row:
-            row[k] = v
 
-    input_df = pd.DataFrame([row])[feature_names]
-    pd_prob = float(model.predict_proba(input_df)[0, 1])
-
-    # Risk segmentation
-    if pd_prob < 0.15:
-        risk_segment = "Low"
-        decision = "✅ Approve"
-    elif pd_prob < 0.35:
-        risk_segment = "Medium"
-        decision = "🔍 Review"
-    else:
-        risk_segment = "High"
-        decision = "❌ Reject"
-
+def predict_single(model, **applicant) -> dict:
+    """Score one applicant. See build_applicant() for the arguments."""
+    X = build_applicant(**applicant)
+    pd_prob = float(model.predict_proba(X)[0, 1])
     return {
         "pd_prob": pd_prob,
-        "risk_segment": risk_segment,
-        "decision": decision,
-        "input_df": input_df,
+        "risk_segment": assign_risk_segment(pd_prob),
+        "decision": recommendation(pd_prob),
+        "input_df": X,
     }
 
 
-# ─────────────────────────────────────────────
-# Portfolio-level predictions
-# ─────────────────────────────────────────────
-
-def add_predictions_to_portfolio(
-    model, feature_names: list, df: pd.DataFrame
-) -> pd.DataFrame:
-    """
-    Add PD predictions and risk segment labels to a portfolio DataFrame.
-
-    Parameters
-    ----------
-    df : pd.DataFrame
-        Must contain columns matching feature_names (or a subset).
-
-    Returns
-    -------
-    pd.DataFrame with added columns: pd_prob, risk_segment
-    """
-    # Align columns: fill missing with 0, drop extras
-    X = pd.DataFrame(0.0, index=df.index, columns=feature_names)
-    common = [c for c in feature_names if c in df.columns]
-    X[common] = df[common].values if len(common) > 0 else X[common]
-
-    df = df.copy()
-    df["pd_prob"] = model.predict_proba(X)[:, 1]
-    df["risk_segment"] = pd.cut(
-        df["pd_prob"],
-        bins=[-np.inf, 0.15, 0.35, np.inf],
-        labels=["Low", "Medium", "High"],
-    )
-    return df
-
-
-# ─────────────────────────────────────────────
-# CLI demo
-# ─────────────────────────────────────────────
-
 if __name__ == "__main__":
-    print("Loading model …")
-    model, feature_names = load_model_artifacts()
-    print(f"Model loaded. Features: {len(feature_names)}")
-
-    # Example prediction — low-risk borrower
-    result = predict_single(
-        model=model,
-        feature_names=feature_names,
-        loan_amnt=10_000,
-        annual_inc=80_000,
-        dti=12.5,
-        int_rate=7.5,
-        fico_low=740,
-        term=36,
-        revol_util=20.0,
-        delinq_2yrs=0,
-    )
-    print(f"\n--- Example: Low-Risk Borrower ---")
-    print(f"PD Probability : {result['pd_prob']:.2%}")
-    print(f"Risk Segment   : {result['risk_segment']}")
-    print(f"Decision       : {result['decision']}")
-
-    # Example — high-risk borrower
-    result2 = predict_single(
-        model=model,
-        feature_names=feature_names,
-        loan_amnt=30_000,
-        annual_inc=35_000,
-        dti=38.0,
-        int_rate=22.5,
-        fico_low=580,
-        term=60,
-        revol_util=88.0,
-        delinq_2yrs=3,
-        pub_rec=2,
-    )
-    print(f"\n--- Example: High-Risk Borrower ---")
-    print(f"PD Probability : {result2['pd_prob']:.2%}")
-    print(f"Risk Segment   : {result2['risk_segment']}")
-    print(f"Decision       : {result2['decision']}")
+    model = load_model()
+    examples = {
+        "Stronger applicant": dict(loan_amnt=10_000, annual_inc=80_000, dti=12.5,
+                                   int_rate=7.5, fico=760, term=36, revol_util=20),
+        "Weaker applicant": dict(loan_amnt=30_000, annual_inc=40_000, dti=35,
+                                 int_rate=22.5, fico=665, term=60, revol_util=88),
+    }
+    for label, applicant in examples.items():
+        r = predict_single(model, **applicant)
+        print(f"{label}: PD {r['pd_prob']:.1%} | {r['risk_segment']} | {r['decision']}")
